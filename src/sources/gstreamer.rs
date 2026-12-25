@@ -20,8 +20,20 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn stop(self, source_label: &str) {
-        if let Err(error) = self.pipeline.set_state(gst::State::Null) {
-            log::warn!("Could not stop '{source_label}' pipeline: {error}");
+        match self.pipeline.set_state(gst::State::Null) {
+            Ok(_) => {
+                let (result, state, pending) = self.pipeline.state(gst::ClockTime::from_seconds(5));
+                if let Err(error) = result {
+                    log::warn!("Could not wait for '{source_label}' to stop: {error}");
+                } else if state != gst::State::Null {
+                    log::warn!(
+                        "Pipeline for '{source_label}' did not stop (state={state:?}, pending={pending:?})"
+                    );
+                }
+            }
+            Err(error) => {
+                log::warn!("Could not stop '{source_label}' pipeline: {error}");
+            }
         }
         if let Some(scrcpy) = self.scrcpy {
             scrcpy::stop(scrcpy, source_label);
@@ -85,10 +97,19 @@ pub fn discover_cameras() -> Vec<SourceKind> {
                     |source| matches!(source, SourceKind::Camera { path: existing, .. } if existing == &path),
                 ) {
                     log::info!("Discovered V4L2 device '{path}' from /dev");
-                    sources.push(v4l2_source(
-                        path.clone(),
-                        format!("V4L2 virtual camera · {path}"),
-                    ));
+                    let source =
+                        v4l2_source(path.clone(), format!("V4L2 virtual camera · {path}"));
+                    if matches!(
+                        &source,
+                        SourceKind::Camera { modes, controls, .. }
+                            if modes.is_empty() && controls.is_empty()
+                    ) {
+                        log::debug!(
+                            "Skipping V4L2 node '{path}' with no accessible capture modes or controls"
+                        );
+                    } else {
+                        sources.push(source);
+                    }
                 }
             }
         }
@@ -131,7 +152,7 @@ pub fn start_capture(
             false,
             Some(scrcpy::display_config(serial)),
         ),
-        SourceKind::DroidCam { name } => return Err(droidcam::unavailable_message(name)),
+        SourceKind::DroidCam { name, .. } => return Err(droidcam::unavailable_message(name)),
         SourceKind::Screen => (
             "ximagesrc use-damage=false show-pointer=true ! videoconvert ! video/x-raw,format=RGBA,framerate=30/1 ! tee name=capture_tee capture_tee. ! queue leaky=downstream max-size-buffers=1 ! appsink name=preview_sink max-buffers=1 drop=true sync=true".into(),
             false,
@@ -177,7 +198,17 @@ pub fn start_capture(
         .ok_or_else(|| "Capture tee missing".to_string())?;
     if let Err(error) = pipeline.set_state(gst::State::Playing) {
         log::error!("Pipeline for '{label}' failed to enter PLAYING: {error}");
-        return Err(format!("{label} failed to enter PLAYING: {error}"));
+        let cleanup = pipeline.set_state(gst::State::Null);
+        let (cleanup_result, state, pending) = pipeline.state(gst::ClockTime::from_seconds(5));
+        let cleanup_detail = match (cleanup, cleanup_result) {
+            (Ok(_), Ok(_)) if state == gst::State::Null => String::new(),
+            (Err(error), _) => format!("; cleanup failed: {error}"),
+            (_, Err(error)) => format!("; waiting for cleanup failed: {error}"),
+            _ => format!("; pipeline remained in {state:?} (pending {pending:?})"),
+        };
+        return Err(format!(
+            "{label} failed to enter PLAYING: {error}{cleanup_detail}"
+        ));
     }
     log::info!("Started GStreamer pipeline for '{label}'");
     Ok(Capture {
@@ -189,6 +220,30 @@ pub fn start_capture(
         sink,
         is_audio,
     })
+}
+
+pub fn start_capture_with_mode(
+    source: &SourceKind,
+    mode: &v4l2::CameraMode,
+    clock: &gst::Clock,
+    shared_base_time: gst::ClockTime,
+) -> Result<Capture, String> {
+    let SourceKind::Camera {
+        path,
+        name,
+        controls,
+        ..
+    } = source
+    else {
+        return Err("Cannot apply a V4L2 mode to a non-camera source".into());
+    };
+    let configured_source = SourceKind::Camera {
+        path: path.clone(),
+        name: name.clone(),
+        controls: controls.clone(),
+        modes: vec![mode.clone()],
+    };
+    start_capture(&configured_source, clock, shared_base_time)
 }
 
 #[cfg(test)]
@@ -211,8 +266,10 @@ mod tests {
         };
         let description = v4l2::pipeline_description("/dev/video0", Some(&mode));
         assert!(
-            description.contains("video/x-raw,format=YUY2,width=640,height=480,framerate=30/1")
+            description
+                .contains("caps=video/x-raw,format=YUY2,width=640,height=480,framerate=30/1")
         );
+        assert!(description.contains("capsfilter name=camera_mode"));
         assert_eq!(description.matches("tee name=capture_tee").count(), 1);
     }
 }

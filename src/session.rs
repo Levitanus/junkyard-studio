@@ -1,0 +1,136 @@
+use std::{collections::BTreeMap, fs, path::Path};
+
+use serde::{Deserialize, Serialize};
+
+use crate::sources::{SourceKind, v4l2::CameraMode};
+
+const CURRENT_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedSource {
+    pub source_type: String,
+    pub identifier: String,
+    pub label: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub camera_mode: Option<CameraMode>,
+    #[serde(default)]
+    pub controls: BTreeMap<String, i64>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl SavedSource {
+    pub fn from_source(source: &SourceKind) -> Option<Self> {
+        let (source_type, identifier) = source.session_identity()?;
+        Some(Self {
+            source_type: source_type.into(),
+            identifier: identifier.into(),
+            label: source.label(),
+            enabled: true,
+            camera_mode: None,
+            controls: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        })
+    }
+
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.source_type, self.identifier)
+    }
+
+    pub fn matches(&self, source: &SourceKind) -> bool {
+        source.session_identity().is_some_and(|(source_type, id)| {
+            self.source_type == source_type && self.identifier == id
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionFile {
+    #[serde(default = "current_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub sources: Vec<SavedSource>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl SessionFile {
+    pub fn new(sources: Vec<SavedSource>) -> Self {
+        Self {
+            version: CURRENT_VERSION,
+            sources,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    pub fn read(path: &Path) -> Result<Self, String> {
+        let text = fs::read_to_string(path)
+            .map_err(|error| format!("Could not read session '{}': {error}", path.display()))?;
+        serde_json::from_str(&text)
+            .map_err(|error| format!("Could not parse session '{}': {error}", path.display()))
+    }
+
+    pub fn write(&self, path: &Path) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|error| format!("Could not serialize session: {error}"))?;
+        fs::write(path, text)
+            .map_err(|error| format!("Could not write session '{}': {error}", path.display()))
+    }
+}
+
+fn current_version() -> u32 {
+    CURRENT_VERSION
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SavedSource, SessionFile};
+    use crate::sources::SourceKind;
+
+    #[test]
+    fn session_source_identity_uses_camera_name_and_android_serial() {
+        let camera = SourceKind::Camera {
+            path: "/dev/video8".into(),
+            name: "USB Camera".into(),
+            modes: Vec::new(),
+            controls: Vec::new(),
+        };
+        let phone = SourceKind::PhoneDisplay {
+            serial: "adb-device-123".into(),
+            name: "Phone display".into(),
+        };
+
+        assert_eq!(
+            SavedSource::from_source(&camera).map(|saved| (
+                saved.source_type.clone(),
+                saved.identifier.clone(),
+                saved.matches(&camera)
+            )),
+            Some(("v4l2".into(), "USB Camera".into(), true))
+        );
+        assert_eq!(
+            SavedSource::from_source(&camera).map(|saved| saved.key()),
+            Some(camera.key())
+        );
+        assert_eq!(
+            SavedSource::from_source(&phone).map(|saved| (saved.source_type, saved.identifier)),
+            Some(("android_display".into(), "adb-device-123".into()))
+        );
+    }
+
+    #[test]
+    fn session_schema_ignores_unknown_fields_and_source_types() {
+        let session: SessionFile = serde_json::from_str(
+            r#"{"version":2,"future_metadata":{"x":1},"sources":[{"source_type":"future_camera","identifier":"id","label":"Future","enabled":false,"future_setting":7}]}"#,
+        )
+        .expect("forward-compatible session should parse");
+
+        assert_eq!(session.version, 2);
+        assert_eq!(session.sources[0].source_type, "future_camera");
+        let output = serde_json::to_value(session).expect("session should serialize");
+        assert_eq!(output["future_metadata"]["x"], 1);
+        assert_eq!(output["sources"][0]["future_setting"], 7);
+    }
+}

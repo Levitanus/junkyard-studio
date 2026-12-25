@@ -1,6 +1,8 @@
 use std::process::Command;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CameraMode {
     pub width: u32,
     pub height: u32,
@@ -215,10 +217,10 @@ pub fn pipeline_description(path: &str, mode: Option<&CameraMode>) -> String {
         path.replace('\\', "\\\\").replace('"', "\\\"")
     );
     let caps = mode
-        .map(|mode| format!(" ! {}", mode.caps()))
+        .map(|mode| format!(" caps={}", mode.caps()))
         .unwrap_or_default();
     format!(
-        "{source}{caps} ! decodebin ! videoconvert ! video/x-raw,format=RGBA ! tee name=capture_tee capture_tee. ! queue leaky=downstream max-size-buffers=1 ! appsink name=preview_sink max-buffers=1 drop=true sync=true"
+        "{source} ! capsfilter name=camera_mode{caps} ! decodebin ! videoconvert ! video/x-raw,format=RGBA ! tee name=capture_tee capture_tee. ! queue leaky=downstream max-size-buffers=1 ! appsink name=preview_sink max-buffers=1 drop=true sync=true"
     )
 }
 

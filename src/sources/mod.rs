@@ -23,6 +23,7 @@ pub enum SourceKind {
         name: String,
     },
     DroidCam {
+        serial: String,
         name: String,
     },
     Screen,
@@ -35,7 +36,7 @@ impl SourceKind {
             Self::Camera { name, .. }
             | Self::PhoneCamera { name, .. }
             | Self::PhoneDisplay { name, .. }
-            | Self::DroidCam { name } => name.clone(),
+            | Self::DroidCam { name, .. } => name.clone(),
             Self::Screen => "Screen capture (X11)".into(),
             Self::JackAudio => "JACK audio input".into(),
         }
@@ -43,12 +44,23 @@ impl SourceKind {
 
     pub fn key(&self) -> String {
         match self {
-            Self::Camera { path, .. } => format!("camera:{path}"),
-            Self::PhoneCamera { serial, .. } => format!("phone-camera:{serial}"),
-            Self::PhoneDisplay { serial, .. } => format!("phone-display:{serial}"),
-            Self::DroidCam { name } => format!("droidcam:{name}"),
-            Self::Screen => "screen".into(),
-            Self::JackAudio => "jack-audio".into(),
+            Self::Camera { name, .. } => format!("v4l2:{name}"),
+            Self::PhoneCamera { serial, .. } => format!("android_camera:{serial}"),
+            Self::PhoneDisplay { serial, .. } => format!("android_display:{serial}"),
+            Self::DroidCam { serial, .. } => format!("android_droidcam:{serial}"),
+            Self::Screen => "screen:x11".into(),
+            Self::JackAudio => "jack_audio:default".into(),
+        }
+    }
+
+    pub fn session_identity(&self) -> Option<(&'static str, &str)> {
+        match self {
+            Self::Camera { name, .. } => Some(("v4l2", name)),
+            Self::PhoneCamera { serial, .. } => Some(("android_camera", serial)),
+            Self::PhoneDisplay { serial, .. } => Some(("android_display", serial)),
+            Self::DroidCam { serial, .. } => Some(("android_droidcam", serial)),
+            Self::Screen => Some(("screen", "x11")),
+            Self::JackAudio => Some(("jack_audio", "default")),
         }
     }
 }

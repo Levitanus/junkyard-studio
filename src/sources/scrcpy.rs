@@ -98,6 +98,7 @@ pub fn discover_sources() -> Vec<SourceKind> {
             });
         } else {
             sources.push(SourceKind::DroidCam {
+                serial: serial.to_string(),
                 name: format!("{phone_name} · DroidCam (configure phone app/OBS V4L2)"),
             });
         }

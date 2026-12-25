@@ -574,6 +574,22 @@ pub fn build_ui(app: &Application) {
             let mut statuses = Vec::new();
             let mut failed_sources = Vec::new();
             for tile in tiles.borrow_mut().iter_mut() {
+                if tile.enabled
+                    && let Some(runtime) = tile.runtime.as_mut()
+                    && let Err(error) = runtime.check_health()
+                {
+                    log::error!("Active source '{}' failed: {error}", tile.label);
+                    set_update(
+                        &tile.latest,
+                        SourceUpdate {
+                            frame: None,
+                            pts_ns: None,
+                            running_time_ns: None,
+                            level: None,
+                            status: format!("Error · {error}"),
+                        },
+                    );
+                }
                 if let Ok(mut latest) = tile.latest.lock()
                     && let Some(update) = latest.take()
                 {
@@ -1063,8 +1079,9 @@ fn selected_camera_mode(
     source: &SourceKind,
     saved: &SavedSource,
 ) -> Option<sources::v4l2::CameraMode> {
-    let SourceKind::Camera { modes, .. } = source else {
-        return None;
+    let modes = match source {
+        SourceKind::Camera { modes, .. } => modes,
+        _ => return None,
     };
     saved
         .camera_mode
@@ -1090,8 +1107,9 @@ fn start_source_capture(
 }
 
 fn apply_saved_controls(source: &SourceKind, saved: &SavedSource) {
-    let SourceKind::Camera { path, controls, .. } = source else {
-        return;
+    let (path, controls) = match source {
+        SourceKind::Camera { path, controls, .. } => (path, controls),
+        _ => return,
     };
     let available = controls
         .iter()

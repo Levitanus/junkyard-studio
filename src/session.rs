@@ -101,6 +101,10 @@ mod tests {
             serial: "adb-device-123".into(),
             name: "Phone display".into(),
         };
+        let local_camera = SourceKind::PhoneCameraApp {
+            serial: "adb-device-123".into(),
+            name: "Phone local camera".into(),
+        };
 
         assert_eq!(
             SavedSource::from_source(&camera).map(|saved| (
@@ -118,6 +122,10 @@ mod tests {
             SavedSource::from_source(&phone).map(|saved| (saved.source_type, saved.identifier)),
             Some(("android_display".into(), "adb-device-123".into()))
         );
+        let saved_camera =
+            SavedSource::from_source(&local_camera).expect("local phone camera is saveable");
+        assert_eq!(saved_camera.key(), local_camera.key());
+        assert!(saved_camera.matches(&local_camera));
     }
 
     #[test]

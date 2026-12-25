@@ -3,10 +3,13 @@ use std::{
     io::{self, BufRead},
     os::fd::{AsRawFd, FromRawFd},
     process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
     thread::{self, JoinHandle},
 };
 
-use crate::sources::SourceKind;
+use gstreamer as gst;
+
+use crate::sources::{SourceKind, phonecam};
 
 pub struct Config {
     pub serial: String,
@@ -20,10 +23,12 @@ pub struct Config {
 }
 
 pub struct Running {
+    serial: String,
     pub child: Child,
     pub feeder: JoinHandle<()>,
     pub logger: JoinHandle<()>,
     pub read_fd: i32,
+    failure: Arc<Mutex<Option<String>>>,
 }
 
 pub fn discover_sources() -> Vec<SourceKind> {
@@ -79,6 +84,12 @@ pub fn discover_sources() -> Vec<SourceKind> {
             .find_map(|column| column.strip_prefix("model:"))
             .unwrap_or(serial);
         let phone_name = format!("{model} ({serial})");
+        if sdk >= phonecam::MIN_SDK {
+            sources.push(SourceKind::PhoneCameraApp {
+                serial: serial.to_string(),
+                name: format!("{phone_name} · local camera app"),
+            });
+        }
         sources.push(SourceKind::PhoneDisplay {
             serial: serial.to_string(),
             name: format!("{phone_name} · display"),
@@ -96,12 +107,11 @@ pub fn discover_sources() -> Vec<SourceKind> {
                 name: format!("{phone_name} · camera"),
                 cameras,
             });
-        } else {
-            sources.push(SourceKind::DroidCam {
-                serial: serial.to_string(),
-                name: format!("{phone_name} · DroidCam (configure phone app/OBS V4L2)"),
-            });
         }
+        sources.push(SourceKind::DroidCam {
+            serial: serial.to_string(),
+            name: format!("{phone_name} · DroidCam"),
+        });
     }
     sources
 }
@@ -167,6 +177,8 @@ pub fn pipeline_description(read_fd: i32) -> String {
 
 pub fn launch(config: &Config) -> Result<Running, String> {
     let mut args = vec!["--serial".to_string(), config.serial.clone()];
+    let codec = select_scrcpy_codec(has_decoder("video/x-h264"), has_decoder("video/x-vp9"))?;
+    args.push(format!("--video-codec={codec}"));
     args.push(if config.camera {
         "--video-source=camera".into()
     } else {
@@ -226,12 +238,16 @@ pub fn launch(config: &Config) -> Result<Running, String> {
     let (read_fd, write_fd) = create_stream_pipe()?;
     let read_file = unsafe { File::from_raw_fd(read_fd) };
     let read_num = read_file.as_raw_fd();
+    let failure = Arc::new(Mutex::new(None));
+    let feeder_failure = failure.clone();
     let feeder = thread::Builder::new()
         .name("scrcpy-video-feed".into())
         .spawn(move || {
             let mut sink = unsafe { File::from_raw_fd(write_fd) };
             if let Err(error) = io::copy(&mut stdout, &mut sink) {
-                log::error!("scrcpy video stream forwarding failed: {error}");
+                let message = format!("scrcpy video stream forwarding failed: {error}");
+                log::error!("{message}");
+                record_failure(&feeder_failure, message);
             } else {
                 log::debug!("scrcpy video stream ended");
             }
@@ -241,6 +257,7 @@ pub fn launch(config: &Config) -> Result<Running, String> {
             error.to_string()
         })?;
     let serial = config.serial.clone();
+    let logger_failure = failure.clone();
     let logger = thread::Builder::new()
         .name("scrcpy-log-drain".into())
         .spawn(move || {
@@ -250,7 +267,16 @@ pub fn launch(config: &Config) -> Result<Running, String> {
                 line.clear();
                 match stderr.read_line(&mut line) {
                     Ok(0) => break,
-                    Ok(_) => log::warn!("scrcpy[{serial}]: {}", line.trim_end()),
+                    Ok(_) => {
+                        let line = line.trim_end();
+                        log::warn!("scrcpy[{serial}]: {line}");
+                        if let Some(error) = startup_failure(line) {
+                            record_failure(
+                                &logger_failure,
+                                format!("scrcpy failed for '{serial}': {error}"),
+                            );
+                        }
+                    }
                     Err(error) => {
                         log::error!("Could not read scrcpy[{serial}] stderr: {error}");
                         break;
@@ -264,11 +290,42 @@ pub fn launch(config: &Config) -> Result<Running, String> {
         })?;
     std::mem::forget(read_file);
     Ok(Running {
+        serial: config.serial.clone(),
         child,
         feeder,
         logger,
         read_fd: read_num,
+        failure,
     })
+}
+
+impl Running {
+    pub fn check(&mut self) -> Result<(), String> {
+        if let Some(error) = self
+            .failure
+            .lock()
+            .map_err(|_| "scrcpy status lock was poisoned".to_string())?
+            .clone()
+        {
+            return Err(error);
+        }
+        match self.child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(format!("scrcpy exited unexpectedly with {status}"));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Err(format!(
+                    "Could not check scrcpy process for '{}': {error}",
+                    self.serial
+                ));
+            }
+        }
+        if self.feeder.is_finished() {
+            return Err("scrcpy video stream stopped unexpectedly".to_string());
+        }
+        Ok(())
+    }
 }
 
 pub fn stop(running: Running, source_label: &str) {
@@ -286,6 +343,105 @@ pub fn stop(running: Running, source_label: &str) {
     }
     if running.logger.join().is_err() {
         log::error!("scrcpy log thread for '{source_label}' panicked");
+    }
+}
+
+fn record_failure(failure: &Mutex<Option<String>>, error: String) {
+    match failure.lock() {
+        Ok(mut failure) => *failure = Some(error),
+        Err(_) => log::error!(
+            "Could not record scrcpy stream failure because its status lock was poisoned"
+        ),
+    }
+}
+
+fn startup_failure(line: &str) -> Option<&'static str> {
+    let line = line.to_ascii_lowercase();
+    if line.contains("camera_in_use") || line.contains("cameraaccessexception") {
+        Some("the phone camera is already in use by another app; close that app and retry")
+    } else if line.contains("camera error:") {
+        Some("scrcpy could not open the phone camera; it may be in use by another app")
+    } else if line.contains("video encoding error") {
+        Some("the phone's video encoder failed to start")
+    } else {
+        None
+    }
+}
+
+fn has_decoder(media_type: &str) -> bool {
+    let factories = match media_type {
+        "video/x-h264" => &[
+            "avdec_h264",
+            "openh264dec",
+            "vaapih264dec",
+            "vah264dec",
+            "nvh264sldec",
+            "qsvh264dec",
+            "v4l2slh264dec",
+        ][..],
+        "video/x-vp9" => &["avdec_vp9", "vp9dec", "vaapivp9dec", "vulkanvp9dec"][..],
+        _ => &[][..],
+    };
+    factories
+        .iter()
+        .any(|name| gst::ElementFactory::find(name).is_some())
+}
+
+pub fn has_h264_decoder() -> bool {
+    has_decoder("video/x-h264")
+}
+
+fn select_scrcpy_codec(h264_available: bool, vp9_available: bool) -> Result<&'static str, String> {
+    if h264_available {
+        Ok("h264")
+    } else if vp9_available {
+        log::warn!("No GStreamer H264 decoder is available; using scrcpy VP9 instead");
+        Ok("vp9")
+    } else {
+        Err(
+            "GStreamer cannot decode scrcpy video: install an H264 decoder (gstreamer1.0-libav or gstreamer1.0-plugins-bad) or a VP9 decoder"
+                .into(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{select_scrcpy_codec, startup_failure};
+
+    #[test]
+    fn reports_scrcpy_camera_busy_instead_of_downstream_errors() {
+        assert_eq!(
+            startup_failure(
+                "java.io.IOException: android.hardware.camera2.CameraAccessException: CAMERA_IN_USE"
+            ),
+            Some("the phone camera is already in use by another app; close that app and retry")
+        );
+        assert_eq!(
+            startup_failure("[server] ERROR: Camera error: 1"),
+            Some("scrcpy could not open the phone camera; it may be in use by another app")
+        );
+        assert_eq!(
+            startup_failure("ERROR: Video encoding error"),
+            Some("the phone's video encoder failed to start")
+        );
+        assert_eq!(
+            startup_failure("ERROR: Recording failed to /dev/stdout"),
+            None
+        );
+        assert_eq!(startup_failure("1 file pushed"), None);
+    }
+
+    #[test]
+    fn prefers_h264_when_a_decoder_is_available() {
+        assert_eq!(select_scrcpy_codec(true, true).unwrap(), "h264");
+        assert_eq!(select_scrcpy_codec(true, false).unwrap(), "h264");
+    }
+
+    #[test]
+    fn falls_back_to_vp9_only_when_h264_is_unavailable() {
+        assert_eq!(select_scrcpy_codec(false, true).unwrap(), "vp9");
+        assert!(select_scrcpy_codec(false, false).is_err());
     }
 }
 

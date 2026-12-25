@@ -20,6 +20,15 @@ pub fn build_source_controls(
         panel.remove(&child);
     }
     match source {
+        SourceKind::DroidCam { .. } => {
+            let title = Label::new(Some("DroidCam"));
+            title.add_css_class("heading");
+            title.set_halign(gtk4::Align::Start);
+            panel.append(&title);
+            panel.append(&Label::new(Some(
+                "Direct JPEG stream over ADB. Adjust camera settings in the DroidCam phone app.",
+            )));
+        }
         SourceKind::Camera {
             path,
             controls,
@@ -32,26 +41,25 @@ pub fn build_source_controls(
             panel.append(&title);
 
             if !modes.is_empty() {
-                let formats = modes
-                    .iter()
-                    .map(|mode| mode.format.clone())
-                    .fold(Vec::<String>::new(), |mut formats, format| {
+                let formats = modes.iter().map(|mode| mode.format.clone()).fold(
+                    Vec::<String>::new(),
+                    |mut formats, format| {
                         if !formats.contains(&format) {
                             formats.push(format);
                         }
                         formats
-                    });
+                    },
+                );
                 let format_refs = formats.iter().map(String::as_str).collect::<Vec<_>>();
-                let format_selector =
-                    DropDown::new(Some(StringList::new(&format_refs)), None::<gtk4::Expression>);
-                let fps_model = StringList::new(&[]);
-                let fps_selector =
-                    DropDown::new(Some(fps_model.clone()), None::<gtk4::Expression>);
-                let resolution_model = StringList::new(&[]);
-                let resolution_selector = DropDown::new(
-                    Some(resolution_model.clone()),
+                let format_selector = DropDown::new(
+                    Some(StringList::new(&format_refs)),
                     None::<gtk4::Expression>,
                 );
+                let fps_model = StringList::new(&[]);
+                let fps_selector = DropDown::new(Some(fps_model.clone()), None::<gtk4::Expression>);
+                let resolution_model = StringList::new(&[]);
+                let resolution_selector =
+                    DropDown::new(Some(resolution_model.clone()), None::<gtk4::Expression>);
                 let mode_row = GtkBox::new(Orientation::Horizontal, 8);
                 mode_row.append(&Label::new(Some("Stream mode")));
                 mode_row.append(&format_selector);
@@ -71,9 +79,10 @@ pub fn build_source_controls(
                 ));
 
                 let current_mode = active_mode.cloned();
-                if let Some(format_index) = current_mode.as_ref().and_then(|mode| {
-                    formats.iter().position(|format| format == &mode.format)
-                }) {
+                if let Some(format_index) = current_mode
+                    .as_ref()
+                    .and_then(|mode| formats.iter().position(|format| format == &mode.format))
+                {
                     format_selector.set_selected(format_index as u32);
                 }
                 let selected_mode = Rc::new(RefCell::new(current_mode));
@@ -113,7 +122,9 @@ pub fn build_source_controls(
                         let current_mode = selected_mode.borrow().clone();
                         let selected_index = current_mode
                             .as_ref()
-                            .and_then(|selected| visible_modes.iter().position(|mode| mode == selected))
+                            .and_then(|selected| {
+                                visible_modes.iter().position(|mode| mode == selected)
+                            })
                             .unwrap_or(0);
                         if let Some(mode) = visible_modes.get(selected_index) {
                             *selected_mode.borrow_mut() = Some(mode.clone());
@@ -144,7 +155,9 @@ pub fn build_source_controls(
                             &fps_model,
                             &fps_selector,
                             &modes,
-                            formats.get(selector.selected() as usize).map(String::as_str),
+                            formats
+                                .get(selector.selected() as usize)
+                                .map(String::as_str),
                             preferred.as_ref(),
                         );
                         update_resolutions();
@@ -169,8 +182,7 @@ pub fn build_source_controls(
                                 .map(String::as_str),
                             fps_selector.selected() as usize,
                         );
-                        if let Some(mode) = visible_modes.get(selector.selected() as usize)
-                        {
+                        if let Some(mode) = visible_modes.get(selector.selected() as usize) {
                             *selected_mode.borrow_mut() = Some(mode.clone());
                             apply_mode(mode);
                         }
@@ -205,8 +217,7 @@ pub fn build_source_controls(
                         log::debug!("Toggled V4L2 boolean control '{control_name}' to {value}");
                         v4l2::set_control(&control_path, &id, value.into());
                     });
-                    if control.id == "white_balance_automatic"
-                        || is_focus_auto_control(&control.id)
+                    if control.id == "white_balance_automatic" || is_focus_auto_control(&control.id)
                     {
                         automatic_controls.push((
                             control.id.clone(),
@@ -246,14 +257,16 @@ pub fn build_source_controls(
                             .unwrap_or(0) as u32,
                     );
                     widget.set_sensitive(!control.inactive && !control.read_only);
-                    let values = control.menu.iter().map(|(value, _)| *value).collect::<Vec<_>>();
+                    let values = control
+                        .menu
+                        .iter()
+                        .map(|(value, _)| *value)
+                        .collect::<Vec<_>>();
                     let control_id = id.clone();
                     let control_path = path.clone();
                     widget.connect_selected_notify(move |widget| {
                         if let Some(value) = values.get(widget.selected() as usize) {
-                            log::debug!(
-                                "Changed V4L2 menu control '{control_id}' to {value}"
-                            );
+                            log::debug!("Changed V4L2 menu control '{control_id}' to {value}");
                             v4l2::set_control(&control_path, &control_id, *value);
                         }
                     });
@@ -273,10 +286,8 @@ pub fn build_source_controls(
                         let reset_widget = widget.clone();
                         let path = path.clone();
                         let control_id = control.id.clone();
-                        let default_index = control
-                            .menu
-                            .iter()
-                            .position(|(value, _)| *value == default);
+                        let default_index =
+                            control.menu.iter().position(|(value, _)| *value == default);
                         reset.connect_clicked(move |_| {
                             if let Some(index) = default_index {
                                 if reset_widget.selected() == index as u32 {
@@ -303,11 +314,7 @@ pub fn build_source_controls(
                     widget.set_hexpand(true);
                     widget.set_draw_value(true);
                     widget.set_digits(0);
-                    widget.set_value(
-                        control
-                            .value
-                            .clamp(control.minimum, control.maximum) as f64,
-                    );
+                    widget.set_value(control.value.clamp(control.minimum, control.maximum) as f64);
                     let has_related_auto = match control.id.as_str() {
                         "white_balance_temperature" => has_auto_white_balance,
                         "exposure_absolute" | "exposure_time_absolute" => has_auto_exposure,
@@ -321,12 +328,7 @@ pub fn build_source_controls(
                     let control_id = id.clone();
                     let control_path = path.clone();
                     widget.connect_value_changed(move |widget| {
-                        let value = quantize_control_value(
-                            widget.value(),
-                            minimum,
-                            maximum,
-                            step,
-                        );
+                        let value = quantize_control_value(widget.value(), minimum, maximum, step);
                         log::debug!("Changed V4L2 numeric control '{control_id}' to {value}");
                         v4l2::set_control(&control_path, &control_id, value);
                     });
@@ -343,12 +345,8 @@ pub fn build_source_controls(
                         let maximum = control.maximum;
                         let step = control.step.max(1);
                         reset.connect_clicked(move |_| {
-                            let default = quantize_control_value(
-                                default as f64,
-                                minimum,
-                                maximum,
-                                step,
-                            );
+                            let default =
+                                quantize_control_value(default as f64, minimum, maximum, step);
                             if widget.value() == default as f64 {
                                 v4l2::set_control(&path, &control_id, default);
                             } else {
@@ -389,9 +387,17 @@ pub fn build_source_controls(
                 }
                 let is_auto_dependent = matches!(
                     control.id.as_str(),
-                    "white_balance_temperature" | "exposure_absolute" | "exposure_time_absolute" | "focus_absolute" | "focus_position"
-                ) && ((control.id == "white_balance_temperature" && has_auto_white_balance)
-                    || (matches!(control.id.as_str(), "exposure_absolute" | "exposure_time_absolute") && has_auto_exposure)
+                    "white_balance_temperature"
+                        | "exposure_absolute"
+                        | "exposure_time_absolute"
+                        | "focus_absolute"
+                        | "focus_position"
+                ) && ((control.id == "white_balance_temperature"
+                    && has_auto_white_balance)
+                    || (matches!(
+                        control.id.as_str(),
+                        "exposure_absolute" | "exposure_time_absolute"
+                    ) && has_auto_exposure)
                     || (matches!(control.id.as_str(), "focus_absolute" | "focus_position")
                         && has_auto_focus));
                 if control.inactive && !is_auto_dependent {
@@ -415,15 +421,13 @@ pub fn build_source_controls(
                 ("autofocus", "focus_position"),
             ];
             for (automatic_id, slider_id) in dependencies {
-                let Some((_, controller)) = automatic_controls
-                    .iter()
-                    .find(|(id, _)| id == automatic_id)
+                let Some((_, controller)) =
+                    automatic_controls.iter().find(|(id, _)| id == automatic_id)
                 else {
                     continue;
                 };
-                let Some((_, slider, read_only, reset_button, config)) = manual_sliders
-                    .iter()
-                    .find(|(id, ..)| id == slider_id)
+                let Some((_, slider, read_only, reset_button, config)) =
+                    manual_sliders.iter().find(|(id, ..)| id == slider_id)
                 else {
                     continue;
                 };
@@ -474,12 +478,18 @@ pub fn build_source_controls(
                 panel.append(&zoom);
             }
             panel.append(&Label::new(Some(
-                "scrcpy does not expose ISO, shutter or manual WB. For those, use DroidCam phone app + V4L2 virtual camera.",
+                "scrcpy does not expose ISO, shutter or manual WB. For those, use the direct DroidCam stream and adjust settings in its phone app.",
             )));
         }
-        SourceKind::DroidCam { name, .. } => panel.append(&Label::new(Some(&format!(
-            "{name}: activate the DroidCam OBS source/virtual camera first; phone-side manual controls are adjusted in the app."
-        )))),
+        SourceKind::PhoneCameraApp { .. } => {
+            let title = Label::new(Some("Local Android camera app"));
+            title.add_css_class("heading");
+            title.set_halign(gtk4::Align::Start);
+            panel.append(&title);
+            panel.append(&Label::new(Some(
+                "Uses Camera2 and the phone's H.264 encoder, up to 1080p30. The companion app will open on the phone and may ask for camera permission.",
+            )));
+        }
         SourceKind::PhoneDisplay { .. } => panel.append(&Label::new(Some(
             "scrcpy display mirroring; this source does not expose phone camera controls.",
         ))),

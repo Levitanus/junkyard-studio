@@ -22,6 +22,7 @@ impl CameraMode {
         let media_type = match self.format.as_str() {
             "MJPG" => "image/jpeg",
             "YUYV" => "video/x-raw,format=YUY2",
+            "YU12" => "video/x-raw,format=I420",
             other => return format!("video/x-raw,format={other}"),
         };
         format!(
@@ -219,8 +220,13 @@ pub fn pipeline_description(path: &str, mode: Option<&CameraMode>) -> String {
     let caps = mode
         .map(|mode| format!(" caps={}", mode.caps()))
         .unwrap_or_default();
+    let decoder = if mode.is_none_or(|mode| mode.format == "MJPG") {
+        " ! decodebin"
+    } else {
+        ""
+    };
     format!(
-        "{source} ! capsfilter name=camera_mode{caps} ! decodebin ! videoconvert ! video/x-raw,format=RGBA ! tee name=capture_tee capture_tee. ! queue leaky=downstream max-size-buffers=1 ! appsink name=preview_sink max-buffers=1 drop=true sync=true"
+        "{source} ! capsfilter name=camera_mode{caps}{decoder} ! videoconvert ! video/x-raw,format=RGBA ! tee name=capture_tee capture_tee. ! queue leaky=downstream max-size-buffers=1 ! appsink name=preview_sink max-buffers=1 drop=true sync=true"
     )
 }
 

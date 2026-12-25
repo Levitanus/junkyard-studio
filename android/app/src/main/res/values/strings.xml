@@ -1,0 +1,23 @@
+<resources>
+    <string name="app_name">Video Recorder Camera</string>
+    <string name="camera_stream_ready">Ready. Start the camera stream from this screen or the desktop recorder.</string>
+    <string name="start_camera_stream">Start camera stream</string>
+    <string name="stop_camera_stream">Stop camera stream</string>
+    <string name="camera_stream_stopped">Camera stream stopped.</string>
+    <string name="camera_stream_error">Camera stream error: %1$s</string>
+    <string name="camera_permission_required">Camera permission is required to stream.</string>
+    <string name="allow_camera_access">Allow camera access to start streaming.</string>
+    <string name="camera_stream_starting">Starting camera stream. Keep this app open if Android pauses it.</string>
+    <string name="notification_channel">Camera stream</string>
+    <string name="notification_title">Video Recorder camera active</string>
+    <string name="notification_content">Streaming the selected phone camera over ADB.</string>
+    <string name="error_camera_disconnected">Camera disconnected.</string>
+    <string name="error_camera_open">Camera could not be opened (error %1$d).</string>
+    <string name="error_start_stream">Could not start camera stream: %1$s</string>
+    <string name="error_start_capture">Could not start camera capture.</string>
+    <string name="error_configure_session">Camera rejected the streaming session.</string>
+    <string name="error_configure_camera">Could not configure camera capture.</string>
+    <string name="error_no_desktop_client">No desktop recorder connected before the stream timed out.</string>
+    <string name="error_accept_connection">Could not accept a desktop camera connection.</string>
+    <string name="error_encoder_stopped">The phone H.264 encoder stopped unexpectedly.</string>
+</resources>

@@ -2,6 +2,7 @@ pub mod controls;
 pub mod droidcam;
 pub mod gstreamer;
 pub mod jack;
+pub mod phonecam;
 pub mod scrcpy;
 pub mod v4l2;
 
@@ -17,6 +18,10 @@ pub enum SourceKind {
         serial: String,
         name: String,
         cameras: Vec<scrcpy::PhoneCamera>,
+    },
+    PhoneCameraApp {
+        serial: String,
+        name: String,
     },
     PhoneDisplay {
         serial: String,
@@ -35,6 +40,7 @@ impl SourceKind {
         match self {
             Self::Camera { name, .. }
             | Self::PhoneCamera { name, .. }
+            | Self::PhoneCameraApp { name, .. }
             | Self::PhoneDisplay { name, .. }
             | Self::DroidCam { name, .. } => name.clone(),
             Self::Screen => "Screen capture (X11)".into(),
@@ -46,6 +52,7 @@ impl SourceKind {
         match self {
             Self::Camera { name, .. } => format!("v4l2:{name}"),
             Self::PhoneCamera { serial, .. } => format!("android_camera:{serial}"),
+            Self::PhoneCameraApp { serial, .. } => format!("android_camera_app:{serial}"),
             Self::PhoneDisplay { serial, .. } => format!("android_display:{serial}"),
             Self::DroidCam { serial, .. } => format!("android_droidcam:{serial}"),
             Self::Screen => "screen:x11".into(),
@@ -57,6 +64,7 @@ impl SourceKind {
         match self {
             Self::Camera { name, .. } => Some(("v4l2", name)),
             Self::PhoneCamera { serial, .. } => Some(("android_camera", serial)),
+            Self::PhoneCameraApp { serial, .. } => Some(("android_camera_app", serial)),
             Self::PhoneDisplay { serial, .. } => Some(("android_display", serial)),
             Self::DroidCam { serial, .. } => Some(("android_droidcam", serial)),
             Self::Screen => Some(("screen", "x11")),

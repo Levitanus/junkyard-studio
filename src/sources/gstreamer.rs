@@ -13,6 +13,7 @@ pub struct Capture {
     pub runtime: Runtime,
     pub sink: gst_app::AppSink,
     pub is_audio: bool,
+    pub phonecam_controls: phonecam::CameraControls,
 }
 
 pub struct Runtime {
@@ -159,6 +160,7 @@ pub fn start_capture(
     let label = source.label();
     let mut droidcam_stream = None;
     let mut phonecam_stream = None;
+    let mut phonecam_controls = phonecam::CameraControls::default();
     let (description, is_audio, phone_config) = match source {
         SourceKind::Camera { path, modes, .. } => {
             if let Some(mode) = modes.first() {
@@ -202,6 +204,7 @@ pub fn start_capture(
             let stream = phonecam::connect(serial)?;
             let description =
                 phonecam_pipeline_description(stream.width, stream.height, stream.fps);
+            phonecam_controls = stream.controls.clone();
             phonecam_stream = Some(stream);
             (description, false, None)
         }
@@ -323,6 +326,7 @@ pub fn start_capture(
         },
         sink,
         is_audio,
+        phonecam_controls,
     })
 }
 

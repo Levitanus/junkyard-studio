@@ -53,6 +53,7 @@ struct SourceTile {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     runtime: Option<sources::gstreamer::Runtime>,
+    phonecam_controls: sources::phonecam::CameraControls,
     latest: Arc<Mutex<Option<SourceUpdate>>>,
     clock: gst::Clock,
     shared_base_time: gst::ClockTime,
@@ -998,6 +999,10 @@ fn create_source_tile(
         .as_ref()
         .map(|capture| capture.is_audio)
         .unwrap_or_else(|| saved.source_type == "jack_audio");
+    let phonecam_controls = capture
+        .as_ref()
+        .map(|capture| capture.phonecam_controls.clone())
+        .unwrap_or_default();
     let (runtime, worker, enabled) = if let Some(capture) = capture {
         let worker = match start_preview_worker(
             &key,
@@ -1065,6 +1070,7 @@ fn create_source_tile(
         stop,
         runtime,
         worker,
+        phonecam_controls,
         latest,
         clock: clock.clone(),
         shared_base_time,
@@ -1189,7 +1195,38 @@ fn build_active_source_controls(
     };
     let tiles = tiles.clone();
     let recording = recording.clone();
-    sources::controls::build_source_controls(panel, &source, active_mode.as_ref(), move |mode| {
+    let phonecam_controls = tiles
+        .borrow()
+        .get(index)
+        .map(|tile| tile.phonecam_controls.clone())
+        .unwrap_or_default();
+    let send_control: sources::controls::ControlSender = Rc::new({
+        let tiles = tiles.clone();
+        move |key: &str, value: &str| {
+            let selected = index;
+            let tiles = tiles.borrow();
+            let runtime = tiles.get(selected).and_then(|tile| {
+                tile.runtime
+                    .as_ref()
+                    .and_then(|runtime| runtime.phonecam.as_ref())
+            });
+            let Some(runtime) = runtime else {
+                log::debug!("Ignoring camera control '{key}': no live Android camera stream");
+                return;
+            };
+            let command = if value.is_empty() {
+                key.to_string()
+            } else {
+                format!("{key} {value}")
+            };
+            sources::phonecam::send_control(runtime, &command);
+        }
+    });
+    sources::controls::build_source_controls_with_sender(
+        panel,
+        &source,
+        active_mode.as_ref(),
+        move |mode| {
         if recording.borrow().is_some() {
             log::warn!("Ignoring camera mode change while recording");
             return;
@@ -1205,7 +1242,10 @@ fn build_active_source_controls(
         if let Err(error) = restart_tile_for_mode(tile, mode) {
             log::error!("Could not apply camera mode to '{}': {error}", tile.label);
         }
-    });
+        },
+        Some(send_control),
+        Some(&phonecam_controls),
+    );
 }
 
 fn restart_tile_for_mode(
@@ -1317,6 +1357,7 @@ fn attach_capture_to_tile(
     };
     tile.worker = Some(worker);
     tile.runtime = Some(capture.runtime);
+    tile.phonecam_controls = capture.phonecam_controls;
     tile.enabled = true;
     tile.saved.enabled = true;
     set_update(

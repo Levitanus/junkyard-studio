@@ -8,6 +8,7 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
@@ -15,6 +16,7 @@ import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.params.RggbChannelVector;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
@@ -23,8 +25,11 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.util.Range;
+import android.util.Rational;
 import android.view.Surface;
 
+import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.Closeable;
@@ -36,6 +41,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Locale;
 
 public final class CameraStreamService extends Service {
     private static final String CHANNEL_ID = "camera_stream";
@@ -44,6 +50,7 @@ public final class CameraStreamService extends Service {
     private static final int WIDTH_LIMIT = 1920;
     private static final int HEIGHT_LIMIT = 1080;
     private static final int FPS = 30;
+    private static final int FIRST_CLIENT_TIMEOUT_MS = 60_000;
     private static final byte[] MAGIC = "VRCAM001".getBytes(StandardCharsets.US_ASCII);
 
     private final Object outputLock = new Object();
@@ -62,6 +69,20 @@ public final class CameraStreamService extends Service {
     private volatile Socket clientSocket;
     private Thread acceptThread;
     private Thread drainThread;
+    private CaptureRequest.Builder requestBuilder;
+    private Rect activeArray;
+    private float maxZoom = 1f;
+    private float evStep = 1f;
+    private String capsPayload = "";
+    private int isoValue;
+    private long exposureTime;
+    private int whiteBalanceTemperature = 6500;
+    private int whiteBalanceTint;
+    private long sentFrameCount;
+
+    private static final int CONTROL_PACKET_TYPE = 3;
+    private static final int CONTROL_REPLY_PACKET_TYPE = 4;
+    private static final int MAX_CONTROL_PAYLOAD = 4096;
 
     @Override
     public void onCreate() {
@@ -263,7 +284,9 @@ public final class CameraStreamService extends Service {
                                         device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
                                 request.addTarget(encoderSurface);
                                 request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+                                requestBuilder = request;
                                 session.setRepeatingRequest(request.build(), null, cameraHandler);
+                                sendCapabilities(device);
                             } catch (CameraAccessException error) {
                                 reportError(getString(R.string.error_start_capture), error);
                             }
@@ -281,22 +304,198 @@ public final class CameraStreamService extends Service {
         }
     }
 
+    private void sendCapabilities(CameraDevice device) {
+        try {
+            CameraCharacteristics characteristics =
+                    ((CameraManager) getSystemService(CAMERA_SERVICE))
+                            .getCameraCharacteristics(device.getId());
+            Rect array = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+            activeArray = array != null ? new Rect(array) : null;
+            Float maxZoomValue = characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+            maxZoom = maxZoomValue != null ? maxZoomValue : 1f;
+            Range<Integer> evRange =
+                    characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+            Rational step = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+            evStep = step != null && step.floatValue() > 0f ? step.floatValue() : 1f;
+            int[] wbModes = characteristics.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES);
+            int[] effectModes = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_EFFECTS);
+            int[] sceneModes = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES);
+            int[] focusModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+            boolean hasFlash = Boolean.TRUE.equals(characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE));
+            Range<Integer> isoRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+            Range<Long> exposureRange =
+                    characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+            Float minFocus = characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+            StringBuilder caps = new StringBuilder();
+            caps.append("v2\n");
+            caps.append("iso ").append(isoRange != null ? isoRange.getLower() : 0)
+                    .append(' ').append(isoRange != null ? isoRange.getUpper() : 0).append('\n');
+            long minExposureNs = exposureRange != null ? exposureRange.getLower() : 0L;
+            long maxExposureNs = exposureRange != null ? exposureRange.getUpper() : 0L;
+            caps.append("exposure ").append(minExposureNs).append(' ').append(maxExposureNs).append('\n');
+            caps.append("ev ").append(evRange != null ? evRange.getLower() : 0)
+                    .append(' ').append(evRange != null ? evRange.getUpper() : 0)
+                    .append(' ').append(evStep).append('\n');
+            caps.append("focus ").append(minFocus != null ? minFocus : 0f).append('\n');
+            caps.append("zoom ").append(maxZoom).append('\n');
+            caps.append("wb ").append(wbRange(wbModes)).append('\n');
+            caps.append("awb ").append(joinModes(wbModes, WB_MODE_NAMES)).append('\n');
+            caps.append("af ").append(joinModes(focusModes, AF_MODE_NAMES)).append('\n');
+            caps.append("scene ").append(joinModes(sceneModes, SCENE_MODE_NAMES)).append('\n');
+            caps.append("effect ").append(joinModes(effectModes, EFFECT_MODE_NAMES)).append('\n');
+            caps.append("flash ").append(hasFlash ? 1 : 0).append('\n');
+            caps.append("fps ").append(FPS).append('\n');
+            caps.append("size ").append(width).append(' ').append(height).append('\n');
+            capsPayload = caps.toString();
+            sendControlReply(capsPayload);
+        } catch (CameraAccessException error) {
+            android.util.Log.w("CameraStreamService", "Could not read camera capabilities", error);
+        }
+    }
+
+    /**
+     * Reports manual white-balance gain limits using only keys available on
+     * every Camera2 device: manual gains exist when AWB can be turned off.
+     * The RggbChannelVector default is (1, 1, 1, 1) and practical phone gains
+     * stay within roughly 1..4 per channel, so that range is advertised.
+     */
+    private static String wbRange(int[] wbModes) {
+        boolean manual = false;
+        if (wbModes != null) {
+            for (int mode : wbModes) {
+                if (mode == CameraCharacteristics.CONTROL_AWB_MODE_OFF) {
+                    manual = true;
+                    break;
+                }
+            }
+        }
+        return manual ? "1 4 4 1" : "none";
+    }
+
+    private static String joinModes(int[] modes, java.util.SortedMap<Integer, String> names) {
+        StringBuilder text = new StringBuilder();
+        if (modes != null) {
+            for (int mode : modes) {
+                String name = names.get(mode);
+                if (name != null) {
+                    if (text.length() > 0) {
+                        text.append(',');
+                    }
+                    text.append(name);
+                }
+            }
+        }
+        return text.length() > 0 ? text.toString() : "none";
+    }
+
+    private static final java.util.SortedMap<Integer, String> WB_MODE_NAMES = buildMap(new Object[][] {
+            {CameraCharacteristics.CONTROL_AWB_MODE_OFF, "off"},
+            {CameraCharacteristics.CONTROL_AWB_MODE_AUTO, "auto"},
+            {CameraCharacteristics.CONTROL_AWB_MODE_INCANDESCENT, "incandescent"},
+            {CameraCharacteristics.CONTROL_AWB_MODE_FLUORESCENT, "fluorescent"},
+            {CameraCharacteristics.CONTROL_AWB_MODE_WARM_FLUORESCENT, "warm_fluorescent"},
+            {CameraCharacteristics.CONTROL_AWB_MODE_DAYLIGHT, "daylight"},
+            {CameraCharacteristics.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT, "cloudy"},
+            {CameraCharacteristics.CONTROL_AWB_MODE_TWILIGHT, "twilight"},
+            {CameraCharacteristics.CONTROL_AWB_MODE_SHADE, "shade"},
+    });
+
+    private static final java.util.SortedMap<Integer, String> AF_MODE_NAMES = buildMap(new Object[][] {
+            {CameraCharacteristics.CONTROL_AF_MODE_OFF, "off"},
+            {CameraCharacteristics.CONTROL_AF_MODE_AUTO, "auto"},
+            {CameraCharacteristics.CONTROL_AF_MODE_MACRO, "macro"},
+            {CameraCharacteristics.CONTROL_AF_MODE_CONTINUOUS_VIDEO, "continuous"},
+            {CameraCharacteristics.CONTROL_AF_MODE_CONTINUOUS_PICTURE, "continuous_picture"},
+            {CameraCharacteristics.CONTROL_AF_MODE_EDOF, "edof"},
+    });
+
+    private static final java.util.SortedMap<Integer, String> SCENE_MODE_NAMES = buildMap(new Object[][] {
+            {CameraCharacteristics.CONTROL_SCENE_MODE_DISABLED, "disabled"},
+            {CameraCharacteristics.CONTROL_SCENE_MODE_ACTION, "action"},
+            {CameraCharacteristics.CONTROL_SCENE_MODE_NIGHT, "night"},
+            {CameraCharacteristics.CONTROL_SCENE_MODE_SUNSET, "sunset"},
+            {CameraCharacteristics.CONTROL_SCENE_MODE_PARTY, "party"},
+            {CameraCharacteristics.CONTROL_SCENE_MODE_PORTRAIT, "portrait"},
+            {CameraCharacteristics.CONTROL_SCENE_MODE_LANDSCAPE, "landscape"},
+            {CameraCharacteristics.CONTROL_SCENE_MODE_SPORTS, "sports"},
+            {CameraCharacteristics.CONTROL_SCENE_MODE_CANDLELIGHT, "candlelight"},
+            {CameraCharacteristics.CONTROL_SCENE_MODE_BARCODE, "barcode"},
+            {CameraCharacteristics.CONTROL_SCENE_MODE_FIREWORKS, "fireworks"},
+            {CameraCharacteristics.CONTROL_SCENE_MODE_SNOW, "snow"},
+            {CameraCharacteristics.CONTROL_SCENE_MODE_BEACH, "beach"},
+            {CameraCharacteristics.CONTROL_SCENE_MODE_STEADYPHOTO, "steadyphoto"},
+            {CameraCharacteristics.CONTROL_SCENE_MODE_THEATRE, "theatre"},
+            {CameraCharacteristics.CONTROL_SCENE_MODE_FACE_PRIORITY, "faces"},
+            {CameraCharacteristics.CONTROL_SCENE_MODE_HIGH_SPEED_VIDEO, "high_speed_video"},
+    });
+
+    private static final java.util.SortedMap<Integer, String> EFFECT_MODE_NAMES = buildMap(new Object[][] {
+            {CameraCharacteristics.CONTROL_EFFECT_MODE_OFF, "off"},
+            {CameraCharacteristics.CONTROL_EFFECT_MODE_MONO, "mono"},
+            {CameraCharacteristics.CONTROL_EFFECT_MODE_NEGATIVE, "negative"},
+            {CameraCharacteristics.CONTROL_EFFECT_MODE_SOLARIZE, "solarize"},
+            {CameraCharacteristics.CONTROL_EFFECT_MODE_SEPIA, "sepia"},
+            {CameraCharacteristics.CONTROL_EFFECT_MODE_POSTERIZE, "posterize"},
+            {CameraCharacteristics.CONTROL_EFFECT_MODE_WHITEBOARD, "whiteboard"},
+            {CameraCharacteristics.CONTROL_EFFECT_MODE_BLACKBOARD, "blackboard"},
+            {CameraCharacteristics.CONTROL_EFFECT_MODE_AQUA, "aqua"},
+    });
+
+    private static java.util.SortedMap<Integer, String> buildMap(Object[][] entries) {
+        java.util.SortedMap<Integer, String> map = new java.util.TreeMap<>();
+        for (Object[] entry : entries) {
+            map.put((Integer) entry[0], (String) entry[1]);
+        }
+        return map;
+    }
+
+    private void sendControlReply(String text) {
+        byte[] payload = text.getBytes(StandardCharsets.US_ASCII);
+        if (payload.length > MAX_CONTROL_PAYLOAD) {
+            payload = Arrays.copyOf(payload, MAX_CONTROL_PAYLOAD);
+        }
+        try {
+            sendPacket(CONTROL_REPLY_PACKET_TYPE, 0, 0, payload);
+        } catch (IOException error) {
+            if (!stopping) {
+                stopSelf();
+            }
+        }
+    }
+
     private void startServer() throws IOException {
         serverSocket = new ServerSocket(PORT, 1, InetAddress.getByName("127.0.0.1"));
-        serverSocket.setSoTimeout(30_000);
+        serverSocket.setSoTimeout(FIRST_CLIENT_TIMEOUT_MS);
         acceptThread =
                 new Thread(
                         () -> {
+                            boolean hadClient = false;
                             while (!stopping) {
                                 try {
                                     Socket client = serverSocket.accept();
                                     client.setTcpNoDelay(true);
                                     attachClient(client);
-                                    return;
+                                    hadClient = true;
+                                    // Wait for the current client to disconnect, then
+                                    // accept the next one so desktop reconnects work.
+                                    while (!stopping) {
+                                        Socket current = clientSocket;
+                                        if (current == null || current.isClosed()) {
+                                            break;
+                                        }
+                                        try {
+                                            Thread.sleep(200);
+                                        } catch (InterruptedException interrupted) {
+                                            return;
+                                        }
+                                    }
                                 } catch (java.net.SocketTimeoutException timeout) {
-                                    reportError(getString(R.string.error_no_desktop_client), timeout);
-                                    stopSelf();
-                                    return;
+                                    if (!hadClient) {
+                                        reportError(getString(R.string.error_no_desktop_client), timeout);
+                                        stopSelf();
+                                        return;
+                                    }
+                                    // Keep waiting; a desktop client may reconnect.
                                 } catch (IOException error) {
                                     if (!stopping) {
                                         reportError(getString(R.string.error_accept_connection), error);
@@ -327,6 +526,10 @@ public final class CameraStreamService extends Service {
         } catch (IllegalStateException error) {
             android.util.Log.d("CameraStreamService", "Could not request a keyframe", error);
         }
+        if (!capsPayload.isEmpty()) {
+            sendControlReply(capsPayload);
+        }
+        startControlReader();
     }
 
     private void writeHandshake(DataOutputStream stream) throws IOException {
@@ -336,6 +539,224 @@ public final class CameraStreamService extends Service {
         stream.writeShort(height);
         stream.writeShort(FPS);
         stream.flush();
+    }
+
+    private void startControlReader() {
+        Thread reader =
+                new Thread(
+                        () -> {
+                            try {
+                                DataInputStream input =
+                                        new DataInputStream(clientSocket.getInputStream());
+                                while (!stopping) {
+                                    int length = input.readInt();
+                                    if (length < 0 || length > MAX_CONTROL_PAYLOAD) {
+                                        return;
+                                    }
+                                    byte[] payload = new byte[length];
+                                    input.readFully(payload);
+                                    String command = new String(payload, StandardCharsets.US_ASCII).trim();
+                                    if (!command.isEmpty()) {
+                                        cameraHandler.post(() -> applyControl(command));
+                                    }
+                                }
+                            } catch (IOException error) {
+                                // Desktop closed the socket; release it so the accept
+                                // loop can serve the next connection.
+                                synchronized (outputLock) {
+                                    output = null;
+                                }
+                                closeQuietly(clientSocket);
+                                clientSocket = null;
+                            }
+                        },
+                        "camera-stream-controls");
+        reader.setDaemon(true);
+        reader.start();
+    }
+
+    private void applyControl(String command) {
+        CaptureRequest.Builder request = requestBuilder;
+        CameraCaptureSession session = captureSession;
+        if (request == null || session == null) {
+            return;
+        }
+        int space = command.indexOf(' ');
+        String key = space < 0 ? command : command.substring(0, space);
+        String value = space < 0 ? "" : command.substring(space + 1).trim();
+        try {
+            switch (key) {
+                case "iso" -> {
+                    int iso = Integer.parseInt(value);
+                    request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+                    request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
+                    request.set(CaptureRequest.SENSOR_SENSITIVITY, iso);
+                    if (exposureTime > 0) {
+                        request.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureTime);
+                    }
+                    isoValue = iso;
+                }
+                case "exposure" -> {
+                    long time = Long.parseLong(value);
+                    request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+                    request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
+                    request.set(CaptureRequest.SENSOR_EXPOSURE_TIME, time);
+                    if (isoValue > 0) {
+                        request.set(CaptureRequest.SENSOR_SENSITIVITY, isoValue);
+                    }
+                    exposureTime = time;
+                }
+                case "auto_exposure" -> {
+                    request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+                    request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                    request.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, Integer.parseInt(value));
+                }
+                case "focus" -> {
+                    float distance = Float.parseFloat(value);
+                    request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+                    request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
+                    request.set(CaptureRequest.LENS_FOCUS_DISTANCE, distance);
+                }
+                case "af" -> {
+                    int mode = modeValue(AF_MODE_NAMES, value);
+                    request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+                    request.set(CaptureRequest.CONTROL_AF_MODE, mode);
+                    request.set(CaptureRequest.LENS_FOCUS_DISTANCE, null);
+                }
+                case "wb" -> {
+                    String[] gains = value.split(" ");
+                    if (gains.length == 4) {
+                        request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+                        request.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF);
+                        request.set(CaptureRequest.COLOR_CORRECTION_MODE,
+                                CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX);
+                        request.set(CaptureRequest.COLOR_CORRECTION_GAINS, new RggbChannelVector(
+                                Float.parseFloat(gains[0]),
+                                Float.parseFloat(gains[1]),
+                                Float.parseFloat(gains[2]),
+                                Float.parseFloat(gains[3])));
+                    }
+                }
+                case "wb_temp" -> {
+                    whiteBalanceTemperature = Math.max(2000, Math.min(8000, Integer.parseInt(value)));
+                    applyWhiteBalance(request);
+                }
+                case "wb_tint" -> {
+                    whiteBalanceTint = Math.max(-100, Math.min(100, Integer.parseInt(value)));
+                    applyWhiteBalance(request);
+                }
+                case "awb" -> {
+                    int mode = modeValue(WB_MODE_NAMES, value);
+                    request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+                    request.set(CaptureRequest.COLOR_CORRECTION_MODE,
+                            CaptureRequest.COLOR_CORRECTION_MODE_FAST);
+                    request.set(CaptureRequest.CONTROL_AWB_MODE, mode);
+                }
+                case "zoom" -> {
+                    float zoom = Float.parseFloat(value);
+                    if (activeArray != null && zoom > 1f && maxZoom >= zoom) {
+                        float scale = 1f / zoom;
+                        int width = activeArray.width();
+                        int height = activeArray.height();
+                        int cropWidth = Math.round(width * scale);
+                        int cropHeight = Math.round(height * scale);
+                        int left = activeArray.left + (width - cropWidth) / 2;
+                        int top = activeArray.top + (height - cropHeight) / 2;
+                        request.set(CaptureRequest.SCALER_CROP_REGION,
+                                new Rect(left, top, left + cropWidth, top + cropHeight));
+                    } else if (activeArray != null) {
+                        request.set(CaptureRequest.SCALER_CROP_REGION, activeArray);
+                    }
+                }
+                case "scene" ->
+                        request.set(CaptureRequest.CONTROL_SCENE_MODE, modeValue(SCENE_MODE_NAMES, value));
+                case "effect" ->
+                        request.set(CaptureRequest.CONTROL_EFFECT_MODE, modeValue(EFFECT_MODE_NAMES, value));
+                case "torch" ->
+                        request.set(CaptureRequest.FLASH_MODE,
+                                "1".equals(value)
+                                        ? CaptureRequest.FLASH_MODE_TORCH
+                                        : CaptureRequest.FLASH_MODE_OFF);
+                case "reset" -> {
+                    request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+                    request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                    request.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO);
+                    request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+                    request.set(CaptureRequest.COLOR_CORRECTION_MODE,
+                            CaptureRequest.COLOR_CORRECTION_MODE_FAST);
+                        whiteBalanceTemperature = 6500;
+                        whiteBalanceTint = 0;
+                    request.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0);
+                    request.set(CaptureRequest.SENSOR_SENSITIVITY, null);
+                    request.set(CaptureRequest.SENSOR_EXPOSURE_TIME, null);
+                    request.set(CaptureRequest.LENS_FOCUS_DISTANCE, null);
+                    request.set(CaptureRequest.SCALER_CROP_REGION, activeArray);
+                    request.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
+                    request.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_DISABLED);
+                    request.set(CaptureRequest.CONTROL_EFFECT_MODE, CaptureRequest.CONTROL_EFFECT_MODE_OFF);
+                    isoValue = 0;
+                    exposureTime = 0L;
+                }
+                default -> {
+                    return;
+                }
+            }
+            session.setRepeatingRequest(request.build(), null, cameraHandler);
+        } catch (CameraAccessException | IllegalArgumentException | IllegalStateException error) {
+            android.util.Log.w("CameraStreamService", "Could not apply camera control: " + command, error);
+        }
+    }
+
+    private static int modeValue(java.util.SortedMap<Integer, String> names, String value) {
+        for (java.util.Map.Entry<Integer, String> entry : names.entrySet()) {
+            if (entry.getValue().equals(value)) {
+                return entry.getKey();
+            }
+        }
+        return 0;
+    }
+
+    private void applyWhiteBalance(CaptureRequest.Builder request) {
+        float[] gains = whiteBalanceGains(whiteBalanceTemperature, whiteBalanceTint);
+        request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+        request.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF);
+        request.set(CaptureRequest.COLOR_CORRECTION_MODE,
+                CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX);
+        request.set(CaptureRequest.COLOR_CORRECTION_GAINS,
+                new RggbChannelVector(gains[0], gains[1], gains[1], gains[2]));
+    }
+
+    private static float[] whiteBalanceGains(int temperatureKelvin, int tint) {
+        double temperature = temperatureKelvin / 100.0;
+        double red;
+        double green;
+        double blue;
+        if (temperature <= 66.0) {
+            red = 255.0;
+            green = 99.4708025861 * Math.log(temperature) - 161.1195681661;
+            blue = temperature <= 19.0
+                    ? 0.0
+                    : 138.5177312231 * Math.log(temperature - 10.0) - 305.0447927307;
+        } else {
+            red = 329.698727446 * Math.pow(temperature - 60.0, -0.1332047592);
+            green = 288.1221695283 * Math.pow(temperature - 60.0, -0.0755148492);
+            blue = 255.0;
+        }
+        red = Math.max(1.0, Math.min(255.0, red));
+        green = Math.max(1.0, Math.min(255.0, green));
+        blue = Math.max(1.0, Math.min(255.0, blue));
+        double strongest = Math.max(red, Math.max(green, blue));
+        float redGain = (float) Math.min(4.0, strongest / red);
+        float greenGain = (float) Math.min(4.0, strongest / green);
+        float blueGain = (float) Math.min(4.0, strongest / blue);
+        double tintScale = Math.pow(2.0, Math.abs(tint) / 100.0);
+        if (tint > 0) {
+            redGain = (float) Math.min(4.0, redGain * tintScale);
+            blueGain = (float) Math.min(4.0, blueGain * tintScale);
+        } else if (tint < 0) {
+            greenGain = (float) Math.min(4.0, greenGain * tintScale);
+        }
+        return new float[] {redGain, greenGain, blueGain};
     }
 
     private void startEncoderDrain() {
@@ -434,9 +855,20 @@ public final class CameraStreamService extends Service {
         synchronized (outputLock) {
             if (type == 0) {
                 codecConfig = payload.clone();
+                android.util.Log.i(
+                        "CameraStreamService",
+                        "Cached H.264 codec configuration (" + payload.length + " bytes)");
             }
             if (output != null) {
                 writePacket(output, type, flags, ptsNs, payload);
+                if (type == 1) {
+                    sentFrameCount++;
+                    if (sentFrameCount == 1 || sentFrameCount % 300 == 0) {
+                        android.util.Log.i(
+                                "CameraStreamService",
+                                "Sent camera frame " + sentFrameCount + " (" + payload.length + " bytes)");
+                    }
+                }
             }
         }
     }

@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Read},
+    io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpStream},
     path::PathBuf,
     process::Command,
@@ -19,7 +19,7 @@ const MAGIC: &[u8; 8] = b"VRCAM001";
 const PROTOCOL_VERSION: u16 = 1;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(10);
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_DIMENSION: u16 = 8192;
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
@@ -29,9 +29,95 @@ pub struct Stream {
     serial: String,
     forward: AdbForward,
     socket: TcpStream,
+    initial_packets: Vec<Packet>,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub controls: CameraControls,
+    control_socket: Option<TcpStream>,
+}
+
+/// Manual camera controls reported by the companion app.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CameraControls {
+    pub iso: Option<(i64, i64)>,
+    pub exposure: Option<(i64, i64)>,
+    pub ev: Option<(i64, i64, f64)>,
+    pub focus: Option<(f64, f64)>,
+    pub zoom: Option<(f64, f64)>,
+    pub awb_modes: Vec<String>,
+    pub af_modes: Vec<String>,
+    pub scene_modes: Vec<String>,
+    pub effect_modes: Vec<String>,
+    pub torch: bool,
+}
+
+impl CameraControls {
+    pub fn is_empty(&self) -> bool {
+        self.iso.is_none()
+            && self.exposure.is_none()
+            && self.ev.is_none()
+            && self.focus.is_none()
+            && self.zoom.is_none()
+            && self.awb_modes.is_empty()
+            && self.af_modes.is_empty()
+            && self.scene_modes.is_empty()
+            && self.effect_modes.is_empty()
+            && !self.torch
+    }
+}
+
+fn parse_capabilities(text: &str) -> CameraControls {
+    let mut controls = CameraControls::default();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let key = parts.next().unwrap_or_default();
+        let values: Vec<&str> = parts.collect();
+        match key {
+            "iso" if values.len() >= 2 => {
+                controls.iso = Some((values[0].parse().unwrap_or(0), values[1].parse().unwrap_or(0)));
+            }
+            "exposure" if values.len() >= 2 => {
+                controls.exposure =
+                    Some((values[0].parse().unwrap_or(0), values[1].parse().unwrap_or(0)));
+            }
+            "ev" if values.len() >= 3 => {
+                controls.ev = Some((
+                    values[0].parse().unwrap_or(0),
+                    values[1].parse().unwrap_or(0),
+                    values[2].parse().unwrap_or(1.0),
+                ));
+            }
+            "focus" if !values.is_empty() => {
+                let max: f64 = values[0].parse().unwrap_or(0.0);
+                if max > 0.0 {
+                    controls.focus = Some((0.0, max));
+                }
+            }
+            "zoom" if !values.is_empty() => {
+                let max: f64 = values[0].parse().unwrap_or(1.0);
+                if max > 1.0 {
+                    controls.zoom = Some((1.0, max));
+                }
+            }
+            "awb" => controls.awb_modes = split_modes(values.first().copied()),
+            "af" => controls.af_modes = split_modes(values.first().copied()),
+            "scene" => controls.scene_modes = split_modes(values.first().copied()),
+            "effect" => controls.effect_modes = split_modes(values.first().copied()),
+            "flash" => controls.torch = values.first() == Some(&"1"),
+            _ => {}
+        }
+    }
+    controls
+}
+
+fn split_modes(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or("none")
+        .split(',')
+        .filter(|mode| !mode.is_empty() && *mode != "none")
+        .map(str::to_string)
+        .collect()
 }
 
 pub struct Running {
@@ -41,6 +127,7 @@ pub struct Running {
     stop: Arc<AtomicBool>,
     worker: JoinHandle<()>,
     failure: Arc<Mutex<Option<String>>>,
+    control_socket: Mutex<Option<TcpStream>>,
 }
 
 struct AdbForward {
@@ -64,6 +151,7 @@ enum Packet {
         data: Vec<u8>,
     },
     EndOfStream,
+    ControlReply(String),
 }
 
 pub fn connect(serial: &str) -> Result<Stream, String> {
@@ -94,29 +182,78 @@ pub fn connect(serial: &str) -> Result<Stream, String> {
         socket
             .set_read_timeout(Some(STREAM_READ_TIMEOUT))
             .map_err(|error| format!("Could not configure Android camera stream: {error}"))?;
+        let (controls, initial_packets) = read_capabilities(&mut socket);
         log::info!(
             "Connected to local Android camera app on '{serial}' at {}x{}@{}",
             handshake.width,
             handshake.height,
             handshake.fps
         );
-        Ok((socket, handshake))
+        let control_socket = socket.try_clone().ok();
+        Ok((socket, handshake, controls, control_socket, initial_packets))
     })();
 
     match result {
-        Ok((socket, handshake)) => Ok(Stream {
+        Ok((socket, handshake, controls, control_socket, initial_packets)) => Ok(Stream {
             serial: serial.to_string(),
             forward,
             socket,
+            initial_packets,
             width: handshake.width,
             height: handshake.height,
             fps: handshake.fps,
+            controls,
+            control_socket,
         }),
         Err(error) => {
             forward.remove();
             Err(error)
         }
     }
+}
+
+fn read_capabilities(socket: &mut TcpStream) -> (CameraControls, Vec<Packet>) {
+    let previous = socket
+        .read_timeout()
+        .ok()
+        .flatten()
+        .unwrap_or(STREAM_READ_TIMEOUT);
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(1_500)));
+    let mut controls = CameraControls::default();
+    let mut initial_packets = Vec::new();
+    loop {
+        match read_packet(socket) {
+            Ok(Packet::ControlReply(text)) => {
+                controls = parse_capabilities(&text);
+                break;
+            }
+            Ok(packet @ Packet::CodecConfig(_)) => initial_packets.push(packet),
+            Ok(packet @ Packet::Frame { .. }) => {
+                initial_packets.push(packet);
+                break;
+            }
+            Ok(Packet::EndOfStream) => {
+                initial_packets.push(Packet::EndOfStream);
+                break;
+            }
+            Err(error) => {
+                log::debug!("Stopped waiting for Android camera capabilities: {error}");
+                break;
+            }
+        }
+    }
+    let _ = socket.set_read_timeout(Some(previous));
+    if controls.is_empty() {
+        log::debug!("Android camera app did not report manual camera controls");
+    } else {
+        log::debug!("Android camera app reported manual controls: {controls:?}");
+    }
+    (controls, initial_packets)
+}
+
+/// Send a camera control command to the companion app.
+pub fn send_control(running: &Running, command: &str) {
+    running.send_control(command);
 }
 
 impl Stream {
@@ -131,16 +268,23 @@ impl Stream {
         let worker_stop = stop.clone();
         let failure = Arc::new(Mutex::new(None));
         let worker_failure = failure.clone();
+        let initial_packets = self.initial_packets;
         let worker = thread::Builder::new()
             .name(format!("phonecam-stream-{}", thread_name(&serial)))
             .spawn(move || {
                 let mut socket = self.socket;
+                let mut initial_packets = initial_packets.into_iter();
                 let mut stream_start_pts = None;
+                let mut frame_count = 0_u64;
                 loop {
                     if worker_stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let packet = match read_packet(&mut socket) {
+                    let packet = match initial_packets
+                        .next()
+                        .map(Ok)
+                        .unwrap_or_else(|| read_packet(&mut socket))
+                    {
                         Ok(packet) => packet,
                         Err(_error) if worker_stop.load(Ordering::Relaxed) => break,
                         Err(error) => {
@@ -152,15 +296,23 @@ impl Stream {
                         }
                     };
                     let (data, pts_ns, is_config, keyframe) = match packet {
-                        Packet::CodecConfig(data) => (data, None, true, false),
+                        Packet::CodecConfig(data) => {
+                            log::info!("Received H.264 codec configuration from Android camera '{worker_serial}' ({} bytes)", data.len());
+                            (data, None, true, false)
+                        }
                         Packet::Frame {
                             pts_ns,
                             keyframe,
                             data,
                         } => {
+                            frame_count += 1;
+                            if frame_count == 1 || frame_count % 300 == 0 {
+                                log::info!("Received Android camera frame {frame_count} from '{worker_serial}' ({} bytes, keyframe={keyframe})", data.len());
+                            }
                             let start = *stream_start_pts.get_or_insert(pts_ns);
                             (data, Some(pts_ns.saturating_sub(start)), false, keyframe)
                         }
+                        Packet::ControlReply(_) => continue,
                         Packet::EndOfStream => break,
                     };
                     let mut buffer = gstreamer::Buffer::from_mut_slice(data);
@@ -206,7 +358,43 @@ impl Stream {
             stop,
             worker,
             failure,
+            control_socket: Mutex::new(self.control_socket),
         })
+    }
+}
+
+impl Running {
+    fn send_control(&self, command: &str) {
+        let guard = match self.control_socket.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                log::warn!("Android camera control lock was poisoned for '{}'", self.serial);
+                return;
+            }
+        };
+        let Some(socket) = guard.as_ref() else {
+            return;
+        };
+        let mut socket = match socket.try_clone() {
+            Ok(socket) => socket,
+            Err(error) => {
+                log::warn!("Could not clone Android camera control socket: {error}");
+                return;
+            }
+        };
+        let payload = command.as_bytes();
+        let length = u32::try_from(payload.len()).unwrap_or(0);
+        let frame = {
+            let mut frame = Vec::with_capacity(4 + payload.len());
+            frame.extend_from_slice(&length.to_be_bytes());
+            frame.extend_from_slice(payload);
+            frame
+        };
+        if let Err(error) = socket.write_all(&frame).and_then(|()| socket.flush()) {
+            log::warn!("Could not send camera control '{command}' to '{}': {error}", self.serial);
+        } else {
+            log::debug!("Sent camera control '{command}' to '{}'", self.serial);
+        }
     }
 }
 
@@ -314,8 +502,20 @@ fn read_packet(reader: &mut impl Read) -> Result<Packet, String> {
             }
         }
         2 if length == 0 && flags == 0 => Ok(Packet::EndOfStream),
+        // Type 3 is a desktop-to-phone control command; type 4 is the
+        // phone-to-desktop control reply (capabilities text).
+        4 if length > 0 && flags == 0 => {
+            let mut data = vec![0; length];
+            reader.read_exact(&mut data).map_err(|error| {
+                format!("Could not read {length}-byte Android camera packet: {error}")
+            })?;
+            Ok(Packet::ControlReply(
+                String::from_utf8_lossy(&data).into_owned(),
+            ))
+        }
         0 | 1 => Err("Android camera packet has an empty payload".into()),
         2 => Err("Android camera end-of-stream packet is malformed".into()),
+        4 => Err("Android camera control reply has an empty payload".into()),
         _ => Err(format!(
             "Android camera app sent unknown packet type {packet_type}"
         )),
@@ -327,15 +527,17 @@ fn ensure_installed(serial: &str) -> Result<(), String> {
         .args(["-s", serial, "shell", "pm", "path", PACKAGE])
         .output()
         .map_err(|error| format!("Could not check Android camera app on '{serial}': {error}"))?;
-    if !output.status.success() {
+    if output.status.success()
+        && String::from_utf8_lossy(&output.stdout).contains("package:")
+    {
+        return Ok(());
+    }
+    if !output.status.success() && output.status.code() != Some(1) {
         return Err(format!(
             "Could not check Android camera app on '{serial}' ({}): {}",
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         ));
-    }
-    if String::from_utf8_lossy(&output.stdout).contains("package:") {
-        return Ok(());
     }
 
     let apk = std::env::var_os("ANDROID_APP_APK")
@@ -489,9 +691,11 @@ impl Drop for AdbForward {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::{io::{Cursor, Write}, net::TcpListener};
 
-    use super::{Packet, read_handshake, read_packet};
+    use super::{
+        CameraControls, Packet, parse_capabilities, read_capabilities, read_handshake, read_packet,
+    };
 
     fn packet_header(packet_type: u8, flags: u8, pts_ns: u64, length: u32) -> Vec<u8> {
         let mut packet = vec![packet_type, flags];
@@ -499,6 +703,32 @@ mod tests {
         packet.extend_from_slice(&pts_ns.to_be_bytes());
         packet.extend_from_slice(&length.to_be_bytes());
         packet
+    }
+
+    #[test]
+    fn parses_camera_capabilities() {
+        let caps = "v2\niso 100 6400\nexposure 100000 800000000\nev -6 6 0.5\n\
+                     focus 10.0\nzoom 4.0\nwb 1 4 4 1\n\
+                     awb auto,daylight,cloudy\naf off,continuous\n\
+                     scene disabled,night\neffect off,mono\nflash 1\n";
+        let controls = parse_capabilities(caps);
+        assert_eq!(controls.iso, Some((100, 6400)));
+        assert_eq!(controls.exposure, Some((100_000, 800_000_000)));
+        assert_eq!(controls.ev, Some((-6, 6, 0.5)));
+        assert_eq!(controls.focus, Some((0.0, 10.0)));
+        assert_eq!(controls.zoom, Some((1.0, 4.0)));
+        assert_eq!(controls.awb_modes, ["auto", "daylight", "cloudy"]);
+        assert_eq!(controls.af_modes, ["off", "continuous"]);
+        assert_eq!(controls.scene_modes, ["disabled", "night"]);
+        assert_eq!(controls.effect_modes, ["off", "mono"]);
+        assert!(controls.torch);
+    }
+
+    #[test]
+    fn empty_capabilities_are_reported_as_unavailable() {
+        let controls = CameraControls::default();
+        assert!(controls.is_empty());
+        assert!(parse_capabilities("v2\n").is_empty());
     }
 
     #[test]
@@ -549,6 +779,31 @@ mod tests {
         assert!(matches!(
             read_packet(&mut Cursor::new(packet)).unwrap(),
             Packet::EndOfStream
+        ));
+    }
+
+    #[test]
+    fn preserves_codec_config_received_before_capabilities() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let sender = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut config = packet_header(0, 0, 0, 2);
+            config.extend_from_slice(&[0x12, 0x34]);
+            socket.write_all(&config).unwrap();
+            let caps = b"iso 100 6400\n";
+            let mut reply = packet_header(4, 0, 0, caps.len() as u32);
+            reply.extend_from_slice(caps);
+            socket.write_all(&reply).unwrap();
+        });
+        let mut socket = std::net::TcpStream::connect(address).unwrap();
+        let (controls, initial_packets) = read_capabilities(&mut socket);
+        sender.join().unwrap();
+
+        assert_eq!(controls.iso, Some((100, 6400)));
+        assert!(matches!(
+            initial_packets.as_slice(),
+            [Packet::CodecConfig(data)] if data.as_slice() == [0x12, 0x34]
         ));
     }
 

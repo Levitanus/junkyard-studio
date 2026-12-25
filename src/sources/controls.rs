@@ -7,14 +7,21 @@ use gtk4::{
 
 use crate::sources::{
     SourceKind,
+    phonecam,
     v4l2::{self, CameraMode},
 };
 
-pub fn build_source_controls(
+/// Callback used to send a control command to a live source (e.g. the Android
+/// camera companion app). Receives the command key and its string value.
+pub type ControlSender = Rc<dyn Fn(&str, &str)>;
+
+pub fn build_source_controls_with_sender(
     panel: &GtkBox,
     source: &SourceKind,
     active_mode: Option<&CameraMode>,
     on_mode_changed: impl Fn(&CameraMode) + 'static,
+    send_control: Option<ControlSender>,
+    phonecam_controls: Option<&phonecam::CameraControls>,
 ) {
     while let Some(child) = panel.first_child() {
         panel.remove(&child);
@@ -489,6 +496,16 @@ pub fn build_source_controls(
             panel.append(&Label::new(Some(
                 "Uses Camera2 and the phone's H.264 encoder, up to 1080p30. The companion app will open on the phone and may ask for camera permission.",
             )));
+            let Some(send) = send_control else {
+                panel.append(&Label::new(Some(
+                    "Enable the source to adjust ISO, exposure, focus, and white balance.",
+                )));
+                return;
+            };
+            let controls = phonecam_controls
+                .cloned()
+                .unwrap_or_default();
+            build_phonecam_controls(panel, &send, &controls);
         }
         SourceKind::PhoneDisplay { .. } => panel.append(&Label::new(Some(
             "scrcpy display mirroring; this source does not expose phone camera controls.",
@@ -499,6 +516,367 @@ pub fn build_source_controls(
         ))),
     }
     panel.set_visible(true);
+}
+
+fn shutter_speeds(min_ns: i64, max_ns: i64) -> Vec<i64> {
+    const STANDARD_SPEEDS_NS: [i64; 19] = [
+        125_000, 250_000, 500_000, 1_000_000, 2_000_000, 4_000_000, 8_000_000,
+        16_666_667, 20_000_000, 25_000_000, 33_333_333, 40_000_000, 50_000_000,
+        66_666_667, 100_000_000, 125_000_000, 250_000_000, 500_000_000,
+        1_000_000_000,
+    ];
+    let minimum = min_ns.max(1);
+    let maximum = max_ns.max(minimum);
+    let speeds = STANDARD_SPEEDS_NS
+        .into_iter()
+        .filter(|speed| (minimum..=maximum).contains(speed))
+        .collect::<Vec<_>>();
+    if speeds.is_empty() {
+        vec![minimum]
+    } else {
+        speeds
+    }
+}
+
+fn format_shutter_speed(ns: i64) -> String {
+    if ns >= 1_000_000_000 {
+        let seconds = ns as f64 / 1_000_000_000.0;
+        if seconds.fract() == 0.0 {
+            format!("{seconds:.0}s")
+        } else {
+            format!("{seconds:.1}s")
+        }
+    } else {
+        let denominator = (1_000_000_000.0 / ns as f64).round() as u64;
+        format!("1/{denominator}")
+    }
+}
+
+fn build_phonecam_controls(
+    panel: &GtkBox,
+    send: &ControlSender,
+    controls: &phonecam::CameraControls,
+) {
+    if controls.is_empty() {
+        panel.append(&Label::new(Some(
+            "The phone did not report manual camera controls (older companion app).",
+        )));
+        return;
+    }
+
+    // Exposure: auto (EV compensation) vs manual ISO + shutter.
+    if controls.iso.is_some() || controls.exposure.is_some() {
+        let auto = CheckButton::with_label("Auto exposure");
+        auto.set_active(true);
+        panel.append(&auto);
+        if let Some((min, max, step)) = controls.ev {
+            let row = GtkBox::new(Orientation::Horizontal, 8);
+            row.append(&Label::new(Some("EV")));
+            let scale = gtk4::Scale::with_range(
+                Orientation::Horizontal,
+                min as f64 * step,
+                max as f64 * step,
+                step,
+            );
+            scale.set_hexpand(true);
+            scale.set_draw_value(true);
+            scale.set_digits(1);
+            scale.set_value(0.0);
+            {
+                let send = SendGuard(Rc::clone(send));
+                scale.connect_value_changed(move |scale| {
+                    let steps = (scale.value() / step).round() as i64;
+                    send.send("auto_exposure", &steps.to_string());
+                });
+            }
+            row.append(&scale);
+            panel.append(&row);
+            {
+                let scale = scale.clone();
+                let send = SendGuard(Rc::clone(send));
+                auto.connect_toggled(move |button| {
+                    scale.set_sensitive(button.is_active());
+                    if button.is_active() {
+                        send.send("auto_exposure", "0");
+                    }
+                });
+            }
+        }
+        if let Some((min, max)) = controls.iso {
+            let row = GtkBox::new(Orientation::Horizontal, 8);
+            row.append(&Label::new(Some("ISO")));
+            let scale = gtk4::Scale::with_range(
+                Orientation::Horizontal,
+                min as f64,
+                max.max(min + 1) as f64,
+                50.0,
+            );
+            scale.set_hexpand(true);
+            scale.set_draw_value(true);
+            scale.set_digits(0);
+            scale.set_sensitive(false);
+            {
+                let send = SendGuard(Rc::clone(send));
+                scale.connect_value_changed(move |scale| {
+                    let iso = scale.value().round() as i64;
+                    send.send("iso", &iso.to_string());
+                });
+            }
+            row.append(&scale);
+            panel.append(&row);
+            auto.connect_toggled({
+                let scale = scale.clone();
+                move |button| {
+                    scale.set_sensitive(!button.is_active());
+                }
+            });
+        }
+        if let Some((min, max)) = controls.exposure {
+            let row = GtkBox::new(Orientation::Horizontal, 8);
+            row.append(&Label::new(Some("Shutter")));
+            let speeds = shutter_speeds(min, max);
+            let scale = gtk4::Scale::with_range(
+                Orientation::Horizontal,
+                0.0,
+                speeds.len().saturating_sub(1) as f64,
+                1.0,
+            );
+            scale.set_hexpand(true);
+            scale.set_draw_value(false);
+            scale.set_sensitive(false);
+            scale.set_tooltip_text(Some("Choose a standard shutter speed"));
+            let speed_label = Label::new(None);
+            speed_label.set_width_chars(7);
+            speed_label.set_xalign(1.0);
+            let initial_index = speeds
+                .iter()
+                .position(|speed| *speed == 20_000_000)
+                .unwrap_or_else(|| speeds.len().saturating_sub(1) / 2);
+            scale.set_value(initial_index as f64);
+            speed_label.set_text(&format_shutter_speed(speeds[initial_index]));
+            {
+                let send = SendGuard(Rc::clone(send));
+                let speeds = speeds.clone();
+                let speed_label = speed_label.clone();
+                scale.connect_value_changed(move |scale| {
+                    let index = (scale.value().round() as usize).min(speeds.len() - 1);
+                    let speed = speeds[index];
+                    speed_label.set_text(&format_shutter_speed(speed));
+                    send.send("exposure", &speed.to_string());
+                });
+            }
+            row.append(&scale);
+            row.append(&speed_label);
+            panel.append(&row);
+            auto.connect_toggled({
+                let scale = scale.clone();
+                move |button| {
+                    scale.set_sensitive(!button.is_active());
+                }
+            });
+        }
+    }
+
+    // Focus: continuous AF vs manual distance.
+    if let Some((min, max)) = controls.focus {
+        let auto = CheckButton::with_label("Autofocus");
+        auto.set_active(true);
+        panel.append(&auto);
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        row.append(&Label::new(Some("Focus")));
+        let scale = gtk4::Scale::with_range(
+            Orientation::Horizontal,
+            min,
+            max.max(min + 0.1),
+            0.1,
+        );
+        scale.set_hexpand(true);
+        scale.set_draw_value(true);
+        scale.set_digits(1);
+        scale.set_sensitive(false);
+        scale.set_tooltip_text(Some("Focus distance in diopters (1/m)"));
+        {
+            let send = SendGuard(Rc::clone(send));
+            scale.connect_value_changed(move |scale| {
+                let value = format!("{:.1}", scale.value());
+                send.send("focus", &value);
+            });
+        }
+        row.append(&scale);
+        panel.append(&row);
+        {
+            let send = SendGuard(Rc::clone(send));
+            auto.connect_toggled({
+                let scale = scale.clone();
+                move |button| {
+                    scale.set_sensitive(!button.is_active());
+                    if button.is_active() {
+                        send.send("af", "continuous");
+                    }
+                }
+            });
+        }
+    }
+
+    // White balance: auto modes vs manual gains.
+    if !controls.awb_modes.is_empty() {
+        let names = controls.awb_modes.iter().map(String::as_str).collect::<Vec<_>>();
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        row.append(&Label::new(Some("White balance")));
+        let selector = DropDown::new(Some(StringList::new(&names)), None::<gtk4::Expression>);
+        {
+            let modes = controls.awb_modes.clone();
+            let send = SendGuard(Rc::clone(send));
+            selector.connect_selected_notify(move |selector| {
+                if let Some(mode) = modes.get(selector.selected() as usize) {
+                    send.send("awb", mode);
+                }
+            });
+        }
+        row.append(&selector);
+        panel.append(&row);
+    }
+
+    if controls.awb_modes.iter().any(|mode| mode == "off") {
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        row.append(&Label::new(Some("WB temperature")));
+        let scale = gtk4::Scale::with_range(Orientation::Horizontal, 2000.0, 8000.0, 100.0);
+        scale.set_hexpand(true);
+        scale.set_draw_value(true);
+        scale.set_digits(0);
+        scale.set_value(6500.0);
+        scale.set_tooltip_text(Some(
+            "Approximate manual white-balance temperature; moving this slider switches AWB off.",
+        ));
+        {
+            let send = SendGuard(Rc::clone(send));
+            scale.connect_value_changed(move |scale| {
+                send.send("wb_temp", &(scale.value().round() as i32).to_string());
+            });
+        }
+        row.append(&scale);
+        panel.append(&row);
+
+        let tint_row = GtkBox::new(Orientation::Horizontal, 8);
+        tint_row.append(&Label::new(Some("Tint")));
+        tint_row.append(&Label::new(Some("Green")));
+        let tint = gtk4::Scale::with_range(Orientation::Horizontal, -100.0, 100.0, 1.0);
+        tint.set_hexpand(true);
+        tint.set_draw_value(true);
+        tint.set_digits(0);
+        tint.set_value(0.0);
+        tint.set_tooltip_text(Some(
+            "Green ↔ magenta fine adjustment; moving this slider switches auto white balance off.",
+        ));
+        {
+            let send = SendGuard(Rc::clone(send));
+            tint.connect_value_changed(move |tint| {
+                send.send("wb_tint", &(tint.value().round() as i32).to_string());
+            });
+        }
+        tint_row.append(&tint);
+        tint_row.append(&Label::new(Some("Magenta")));
+        panel.append(&tint_row);
+    }
+
+    if let Some((min, max)) = controls.zoom {
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        row.append(&Label::new(Some("Zoom")));
+        let scale = gtk4::Scale::with_range(
+            Orientation::Horizontal,
+            min,
+            max.max(min + 0.1),
+            0.1,
+        );
+        scale.set_hexpand(true);
+        scale.set_draw_value(true);
+        scale.set_digits(1);
+        scale.set_value(min);
+        {
+            let send = SendGuard(Rc::clone(send));
+            scale.connect_value_changed(move |scale| {
+                let value = format!("{:.1}", scale.value());
+                send.send("zoom", &value);
+            });
+        }
+        row.append(&scale);
+        panel.append(&row);
+    }
+
+    if !controls.scene_modes.is_empty() {
+        let names = controls
+            .scene_modes
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        row.append(&Label::new(Some("Scene")));
+        let selector = DropDown::new(Some(StringList::new(&names)), None::<gtk4::Expression>);
+        {
+            let modes = controls.scene_modes.clone();
+            let send = SendGuard(Rc::clone(send));
+            selector.connect_selected_notify(move |selector| {
+                if let Some(mode) = modes.get(selector.selected() as usize) {
+                    send.send("scene", mode);
+                }
+            });
+        }
+        row.append(&selector);
+        panel.append(&row);
+    }
+
+    if !controls.effect_modes.is_empty() {
+        let names = controls
+            .effect_modes
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        row.append(&Label::new(Some("Effect")));
+        let selector = DropDown::new(Some(StringList::new(&names)), None::<gtk4::Expression>);
+        {
+            let modes = controls.effect_modes.clone();
+            let send = SendGuard(Rc::clone(send));
+            selector.connect_selected_notify(move |selector| {
+                if let Some(mode) = modes.get(selector.selected() as usize) {
+                    send.send("effect", mode);
+                }
+            });
+        }
+        row.append(&selector);
+        panel.append(&row);
+    }
+
+    if controls.torch {
+        let torch = CheckButton::with_label("Torch (LED on)");
+        {
+            let send = SendGuard(Rc::clone(send));
+            torch.connect_toggled(move |button| {
+                send.send("torch", if button.is_active() { "1" } else { "0" });
+            });
+        }
+        panel.append(&torch);
+    }
+
+    let reset = Button::with_label("Reset to auto");
+    reset.set_tooltip_text(Some(
+        "Restore auto exposure, autofocus, auto white balance, and no zoom",
+    ));
+    {
+        let send = SendGuard(Rc::clone(send));
+        reset.connect_clicked(move |_| send.send("reset", ""));
+    }
+    panel.append(&reset);
+}
+
+/// Wrapper so control callbacks can be `Fn` while capturing the sender.
+#[derive(Clone)]
+struct SendGuard(ControlSender);
+
+impl SendGuard {
+    fn send(&self, key: &str, value: &str) {
+        (self.0)(key, value);
+    }
 }
 
 fn available_camera_fps(modes: &[CameraMode], format: Option<&str>) -> Vec<u32> {
@@ -701,9 +1079,9 @@ fn has_adjustable_range(minimum: i64, maximum: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        available_camera_fps, filtered_camera_modes, has_adjustable_range,
+        available_camera_fps, filtered_camera_modes, format_shutter_speed, has_adjustable_range,
         is_exposure_auto_control, is_exposure_time_control, is_focus_auto_control,
-        is_manual_exposure, manual_exposure_values, quantize_control_value,
+        is_manual_exposure, manual_exposure_values, quantize_control_value, shutter_speeds,
     };
     use crate::sources::v4l2::CameraMode;
 
@@ -759,6 +1137,15 @@ mod tests {
         assert!(is_manual_exposure(1));
         assert!(!is_manual_exposure(2));
         assert!(!is_manual_exposure(3));
+    }
+
+    #[test]
+    fn shutter_speed_choices_are_conventional_and_within_sensor_range() {
+        let speeds = shutter_speeds(10_000_000, 100_000_000);
+        assert!(speeds.contains(&20_000_000));
+        assert!(speeds.iter().all(|speed| (10_000_000..=100_000_000).contains(speed)));
+        assert_eq!(format_shutter_speed(20_000_000), "1/50");
+        assert_eq!(format_shutter_speed(1_000_000_000), "1s");
     }
 
     #[test]

@@ -78,18 +78,6 @@ pub fn build_ui(app: &Application) {
     file_menu::install(app, &overview);
     root.append(&gtk4::PopoverMenuBar::from_model(Some(&file_menu::menu())));
 
-    let header = GtkBox::new(Orientation::Horizontal, 8);
-    let title = Label::new(Some("Video Recorder"));
-    title.add_css_class("title-2");
-    title.set_halign(gtk4::Align::Start);
-    let phase = Label::new(Some("SETUP · MONITOR ONLY"));
-    phase.add_css_class("success");
-    phase.set_halign(gtk4::Align::End);
-    phase.set_hexpand(true);
-    header.append(&title);
-    header.append(&phase);
-    root.append(&header);
-
     let available_sources = Rc::new(RefCell::new(sources::discover_sources()));
     log::info!(
         "Discovered {} available source(s)",
@@ -115,7 +103,7 @@ pub fn build_ui(app: &Application) {
     let active_source_model = StringList::new(&[]);
     let active_source_selector =
         DropDown::new(Some(active_source_model.clone()), None::<gtk4::Expression>);
-    active_source_selector.set_hexpand(true);
+    active_source_selector.set_size_request(134, -1);
     let remove_button = Button::with_label("Remove");
     let source_enabled = CheckButton::with_label("Source enabled");
     source_enabled.set_active(false);
@@ -145,15 +133,19 @@ pub fn build_ui(app: &Application) {
     let source_controls_scroll = ScrolledWindow::builder()
         .child(&controls_scroll_content)
         .hexpand(true)
-        .vexpand(true)
+        .vexpand(false)
+        .min_content_height(200)
         .build();
     let controls_column = GtkBox::new(Orientation::Vertical, 6);
     controls_column.set_hexpand(true);
-    controls_column.set_vexpand(true);
+    controls_column.set_vexpand(false);
     controls_column.append(&source_controls_scroll);
 
     let active_source_column = GtkBox::new(Orientation::Vertical, 8);
     active_source_column.set_size_request(150, -1);
+    active_source_column.set_hexpand(false);
+    active_source_column.set_vexpand(false);
+    active_source_column.set_halign(gtk4::Align::Start);
     let active_label = Label::new(Some("Active source"));
     active_label.set_halign(gtk4::Align::Start);
     active_source_column.append(&active_label);
@@ -163,10 +155,14 @@ pub fn build_ui(app: &Application) {
 
     let source_controls_row = GtkBox::new(Orientation::Horizontal, 10);
     source_controls_row.set_size_request(-1, 200);
+    source_controls_row.set_hexpand(true);
+    source_controls_row.set_vexpand(false);
     source_controls_row.append(&active_source_column);
     source_controls_row.append(&controls_column);
     let active_source_expander = gtk4::Expander::new(Some("Active source controls"));
     active_source_expander.set_expanded(true);
+    active_source_expander.set_hexpand(true);
+    active_source_expander.set_vexpand(false);
     active_source_expander.set_child(Some(&source_controls_row));
     root.append(&active_source_expander);
 
@@ -449,7 +445,6 @@ pub fn build_ui(app: &Application) {
         let record_button = record_button.clone();
         let stop_button = stop_button.clone();
         let overview = overview.clone();
-        let phase = phase.clone();
         let record_button_action = record_button.clone();
         let stop_button_action = stop_button.clone();
         record_button.connect_clicked(move |_| {
@@ -484,7 +479,6 @@ pub fn build_ui(app: &Application) {
                         "Recording {} synchronized files",
                         session.files().len()
                     ));
-                    phase.set_text("RECORDING");
                     *recording.borrow_mut() = Some(session);
                     record_button_action.set_sensitive(false);
                     stop_button_action.set_sensitive(true);
@@ -502,7 +496,6 @@ pub fn build_ui(app: &Application) {
         let overview = overview.clone();
         let record_button = record_button.clone();
         let stop_button = stop_button.clone();
-        let phase = phase.clone();
         let take_number = take_number.clone();
         let record_button_action = record_button.clone();
         let stop_button_action = stop_button.clone();
@@ -519,7 +512,6 @@ pub fn build_ui(app: &Application) {
                     }
                 }
                 take_number.set_value(take_number.value() + 1.0);
-                phase.set_text("SETUP · MONITOR ONLY");
                 record_button_action.set_sensitive(true);
                 stop_button_action.set_sensitive(false);
             }

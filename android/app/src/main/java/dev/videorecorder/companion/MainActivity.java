@@ -117,16 +117,10 @@ public final class MainActivity extends Activity {
             return;
         }
         startAfterPermission = true;
-        if (Build.VERSION.SDK_INT >= 33) {
-            requestPermissions(
-                    new String[] {
-                        Manifest.permission.CAMERA,
-                        Manifest.permission.POST_NOTIFICATIONS
-                    },
-                    REQUEST_PERMISSIONS);
-        } else {
-            requestPermissions(new String[] {Manifest.permission.CAMERA}, REQUEST_PERMISSIONS);
-        }
+        // Notification permission is optional for a foreground-service notification.
+        // Requesting it alongside camera permission adds a second first-run prompt
+        // and can leave ADB-launched startup waiting for an unnecessary tap.
+        requestPermissions(new String[] {Manifest.permission.CAMERA}, REQUEST_PERMISSIONS);
         status.setText(R.string.allow_camera_access);
     }
 

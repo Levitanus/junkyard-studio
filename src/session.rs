@@ -18,6 +18,8 @@ pub struct SavedSource {
     #[serde(default)]
     pub controls: BTreeMap<String, i64>,
     #[serde(default)]
+    pub phone_controls: BTreeMap<String, String>,
+    #[serde(default)]
     pub offset_ms: i64,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -26,13 +28,21 @@ pub struct SavedSource {
 impl SavedSource {
     pub fn from_source(source: &SourceKind) -> Option<Self> {
         let (source_type, identifier) = source.session_identity()?;
+        let controls = match source {
+            SourceKind::Camera { controls, .. } => controls
+                .iter()
+                .map(|control| (control.id.clone(), control.value))
+                .collect(),
+            _ => BTreeMap::new(),
+        };
         Some(Self {
             source_type: source_type.into(),
             identifier: identifier.into(),
             label: source.label(),
             enabled: true,
             camera_mode: None,
-            controls: BTreeMap::new(),
+            controls,
+            phone_controls: BTreeMap::new(),
             offset_ms: 0,
             extra: BTreeMap::new(),
         })
@@ -159,6 +169,20 @@ mod tests {
         session.sources[0].offset_ms = -125;
         let output = serde_json::to_value(session).expect("session should serialize");
         assert_eq!(output["sources"][0]["offset_ms"], -125);
+    }
+
+    #[test]
+    fn phone_camera_settings_round_trip_with_legacy_sessions() {
+        let mut session: SessionFile = serde_json::from_str(
+            r#"{"sources":[{"source_type":"android_camera_app","identifier":"phone","label":"Phone"}]}"#,
+        )
+        .expect("legacy session should load without phone controls");
+        assert!(session.sources[0].phone_controls.is_empty());
+        session.sources[0]
+            .phone_controls
+            .insert("iso".into(), "400".into());
+        let output = serde_json::to_value(session).expect("session should serialize");
+        assert_eq!(output["sources"][0]["phone_controls"]["iso"], "400");
     }
 
     #[test]

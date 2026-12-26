@@ -274,6 +274,9 @@ pub fn build_ui(app: &Application) {
     let active_source_selector =
         DropDown::new(Some(active_source_model.clone()), None::<gtk4::Expression>);
     active_source_selector.set_size_request(134, -1);
+    let monitor_model = StringList::new(&["Grid", "Selected source", "Health only"]);
+    let monitor_selector = DropDown::new(Some(monitor_model), None::<gtk4::Expression>);
+    monitor_selector.set_selected(0);
     let remove_button = Button::with_label("Remove");
     let source_enabled = CheckButton::with_label("Source enabled");
     source_enabled.set_active(false);
@@ -331,6 +334,10 @@ pub fn build_ui(app: &Application) {
     active_label.set_halign(gtk4::Align::Start);
     active_source_column.append(&active_label);
     active_source_column.append(&active_source_selector);
+    let monitor_label = Label::new(Some("Monitor mode"));
+    monitor_label.set_halign(gtk4::Align::Start);
+    active_source_column.append(&monitor_label);
+    active_source_column.append(&monitor_selector);
     active_source_column.append(&remove_button);
     active_source_column.append(&source_enabled);
 
@@ -351,8 +358,10 @@ pub fn build_ui(app: &Application) {
 
     let add_button = Button::with_label("Add source");
     let refresh_button = Button::with_label("Refresh");
+    let initial_output_directory = crate::preferences::last_directory("recording")
+        .unwrap_or_else(recording_actions::default_output_directory);
     let output_path = gtk4::Entry::builder()
-        .text(recording_actions::default_output_directory().to_string_lossy())
+        .text(initial_output_directory.to_string_lossy())
         .hexpand(true)
         .build();
     output_path.set_tooltip_text(Some("Folder where recordings are saved"));
@@ -363,10 +372,6 @@ pub fn build_ui(app: &Application) {
     grid_record_button.set_tooltip_text(Some(
         "Record the visible source mosaic and the JACK audio reference into one Matroska file.",
     ));
-    let monitor_model = StringList::new(&["Grid", "Selected source", "Health only"]);
-    let monitor_selector = DropDown::new(Some(monitor_model), None::<gtk4::Expression>);
-    monitor_selector.set_selected(0);
-
     let output_row = GtkBox::new(Orientation::Horizontal, 8);
     output_row.append(&Label::new(Some("Output folder")));
     output_row.append(&output_path);
@@ -382,8 +387,6 @@ pub fn build_ui(app: &Application) {
     toolbar.append(&take_number);
     toolbar.append(&record_button);
     toolbar.append(&grid_record_button);
-    toolbar.append(&Label::new(Some("Monitor")));
-    toolbar.append(&monitor_selector);
 
     let grid = gtk4::Grid::builder()
         .column_spacing(12)
@@ -418,6 +421,10 @@ pub fn build_ui(app: &Application) {
     browse_button.connect_clicked({
         let directory_dialog = directory_dialog.clone();
         move |_| {
+            if let Some(folder) = crate::preferences::last_directory("recording") {
+                let folder = gtk4::gio::File::for_path(folder);
+                let _ = directory_dialog.set_current_folder(Some(&folder));
+            }
             log::debug!("Opening output directory chooser");
             directory_dialog.show();
         }
@@ -428,6 +435,7 @@ pub fn build_ui(app: &Application) {
             if response == gtk4::ResponseType::Accept
                 && let Some(path) = dialog.file().and_then(|file| file.path())
             {
+                crate::preferences::remember_directory("recording", path.clone());
                 log::info!("Selected output directory '{}'", path.display());
                 output_path.set_text(&path.to_string_lossy());
             }
@@ -547,7 +555,6 @@ pub fn build_ui(app: &Application) {
                     tile.shared_base_time,
                 );
                 stop_tile_capture(tile);
-                saved.enabled = false;
                 tile.saved = saved.clone();
                 let replacement = create_source_tile(
                     kind,
@@ -663,6 +670,7 @@ pub fn build_ui(app: &Application) {
                     return;
                 }
             }
+            apply_saved_phone_controls(&tiles, selected);
             apply_normalized_offsets(&mut tiles.borrow_mut());
             update_monitor_layout(
                 &grid,
@@ -949,6 +957,7 @@ pub fn build_ui(app: &Application) {
                 for (key, error) in &failed_sources {
                     if let Some(tile) = tiles.borrow_mut().iter_mut().find(|tile| tile.key == *key)
                     {
+                        tile.saved.enabled = false;
                         set_update(
                             &tile.latest,
                             SourceUpdate {
@@ -1116,6 +1125,10 @@ pub fn build_ui(app: &Application) {
                 PathBuf::from(output_path.text().as_str()),
             ) {
                 Ok(session) => {
+                    crate::preferences::remember_directory(
+                        "recording",
+                        PathBuf::from(output_path.text().as_str()),
+                    );
                     log::info!(
                         "Recording started for {} source(s): {:?}",
                         session.files().len(),
@@ -1411,6 +1424,9 @@ pub fn build_ui(app: &Application) {
                     .map(|tile| tile.label.clone())
                     .collect::<Vec<_>>();
                 *tiles.borrow_mut() = restored_tiles;
+                for index in 0..tiles.borrow().len() {
+                    apply_saved_phone_controls(&tiles, index);
+                }
                 update_monitor_layout(
                     &grid,
                     &tiles.borrow(),
@@ -1626,6 +1642,83 @@ fn apply_saved_controls(source: &SourceKind, saved: &SavedSource) {
     }
 }
 
+fn apply_saved_phone_controls(tiles: &Rc<RefCell<Vec<SourceTile>>>, index: usize) {
+    let tiles = tiles.borrow();
+    let Some(tile) = tiles.get(index) else {
+        return;
+    };
+    let Some(runtime) = tile
+        .runtime
+        .as_ref()
+        .and_then(|runtime| runtime.phonecam.as_ref())
+    else {
+        return;
+    };
+    if tile.saved.phone_controls.contains_key("reset") {
+        sources::phonecam::send_control(runtime, "reset");
+        return;
+    }
+    let manual_exposure = tile
+        .saved
+        .phone_controls
+        .get("auto_exposure")
+        .is_some_and(|value| value == "manual");
+    let manual_white_balance = tile
+        .saved
+        .phone_controls
+        .get("awb")
+        .is_some_and(|value| value == "off");
+    if tile.saved.phone_controls.contains_key("reset") {
+        sources::phonecam::send_control(runtime, "reset");
+    }
+    if let Some(mode) = tile.saved.phone_controls.get("auto_exposure") {
+        if mode == "manual" {
+            sources::phonecam::send_control(runtime, "auto_exposure manual");
+        } else {
+            sources::phonecam::send_control(runtime, &format!("auto_exposure {mode}"));
+        }
+    } else if !manual_exposure {
+        sources::phonecam::send_control(runtime, "auto_exposure 0");
+    }
+    if let Some(mode) = tile.saved.phone_controls.get("af") {
+        sources::phonecam::send_control(runtime, &format!("af {mode}"));
+    } else if !tile.saved.phone_controls.contains_key("focus") {
+        sources::phonecam::send_control(runtime, "af continuous");
+    }
+    if let Some(mode) = tile.saved.phone_controls.get("awb") {
+        sources::phonecam::send_control(runtime, &format!("awb {mode}"));
+    } else {
+        sources::phonecam::send_control(runtime, "awb auto");
+    }
+    for key in [
+        "auto_exposure",
+        "iso",
+        "exposure",
+        "af",
+        "focus",
+        "awb",
+        "wb_temp",
+        "wb_tint",
+        "zoom",
+        "scene",
+        "effect",
+        "torch",
+    ] {
+        if matches!(key, "iso" | "exposure") && !manual_exposure {
+            continue;
+        }
+        if matches!(key, "wb_temp" | "wb_tint") && !manual_white_balance {
+            continue;
+        }
+        if let Some(value) = tile.saved.phone_controls.get(key) {
+            if matches!(key, "auto_exposure" | "af" | "awb") || (key == "reset") {
+                continue;
+            }
+            sources::phonecam::send_control(runtime, &format!("{key} {value}"));
+        }
+    }
+}
+
 fn ordered_saved_controls(controls: &std::collections::BTreeMap<String, i64>) -> Vec<(&str, i64)> {
     controls
         .iter()
@@ -1677,15 +1770,52 @@ fn build_active_source_controls(
         panel.remove(&child);
     }
     if !enabled {
-        append_source_offset_control(panel, tiles, index);
-        panel.append(&Label::new(Some(&format!(
-            "{}. Enable the source to restore its controls.",
-            if source.is_some() {
-                "Source is disabled"
+        if let Some(source) = source.as_ref() {
+            if let SourceKind::Camera {
+                path,
+                name,
+                modes,
+                controls,
+            } = source
+            {
+                let mut controls = controls.clone();
+                if let Some(tile) = tiles.borrow().get(index) {
+                    for control in &mut controls {
+                        if let Some(value) = tile.saved.controls.get(&control.id) {
+                            control.value = *value;
+                        }
+                    }
+                }
+                let display_source = SourceKind::Camera {
+                    path: path.clone(),
+                    name: name.clone(),
+                    modes: modes.clone(),
+                    controls,
+                };
+                let saved_controls_panel = GtkBox::new(Orientation::Vertical, 6);
+                sources::controls::build_source_controls_with_sender(
+                    &saved_controls_panel,
+                    &display_source,
+                    active_mode.as_ref(),
+                    |_| {},
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                saved_controls_panel.set_sensitive(false);
+                panel.append(&saved_controls_panel);
             } else {
-                "Source is not currently available"
+                panel.append(&Label::new(Some(&format!(
+                    "{} is disabled. Its settings will be restored when reactivated.",
+                    label
+                ))));
             }
-        ))));
+        }
+        append_source_offset_control(panel, tiles, index);
+        if source.is_none() {
+            panel.append(&Label::new(Some("Source is not currently available.")));
+        }
         return;
     }
     let Some(source) = source else {
@@ -1706,12 +1836,42 @@ fn build_active_source_controls(
         let tiles = tiles.clone();
         move |key: &str, value: &str| {
             let selected = index;
-            let tiles = tiles.borrow();
-            let runtime = tiles.get(selected).and_then(|tile| {
-                tile.runtime
-                    .as_ref()
-                    .and_then(|runtime| runtime.phonecam.as_ref())
-            });
+            let mut tiles_ref = tiles.borrow_mut();
+            let Some(tile) = tiles_ref.get_mut(selected) else {
+                return;
+            };
+            if key == "reset" {
+                tile.saved.phone_controls.clear();
+            }
+            if value.is_empty() {
+                tile.saved.phone_controls.remove(key);
+            } else {
+                tile.saved
+                    .phone_controls
+                    .insert(key.to_string(), value.to_string());
+                if matches!(key, "wb_temp" | "wb_tint") {
+                    tile.saved.phone_controls.insert("awb".into(), "off".into());
+                }
+                if key == "auto_exposure" && value != "manual" {
+                    tile.saved.phone_controls.remove("iso");
+                    tile.saved.phone_controls.remove("exposure");
+                }
+                if key == "af" && value != "off" {
+                    tile.saved.phone_controls.remove("focus");
+                }
+                if key == "awb" && value != "off" {
+                    tile.saved.phone_controls.remove("wb_temp");
+                    tile.saved.phone_controls.remove("wb_tint");
+                }
+                if key == "auto_exposure" && value != "manual" {
+                    tile.saved.phone_controls.remove("iso");
+                    tile.saved.phone_controls.remove("exposure");
+                }
+            }
+            let runtime = tile
+                .runtime
+                .as_ref()
+                .and_then(|runtime| runtime.phonecam.as_ref());
             let Some(runtime) = runtime else {
                 log::debug!("Ignoring camera control '{key}': no live Android camera stream");
                 return;
@@ -1722,6 +1882,19 @@ fn build_active_source_controls(
                 format!("{key} {value}")
             };
             sources::phonecam::send_control(runtime, &command);
+        }
+    });
+    let phonecam_settings = tiles
+        .borrow()
+        .get(index)
+        .map(|tile| tile.saved.phone_controls.clone())
+        .unwrap_or_default();
+    let save_v4l2_control: Rc<dyn Fn(&str, i64)> = Rc::new({
+        let tiles = tiles.clone();
+        move |id, value| {
+            if let Some(tile) = tiles.borrow_mut().get_mut(index) {
+                tile.saved.controls.insert(id.to_string(), value);
+            }
         }
     });
     sources::controls::build_source_controls_with_sender(
@@ -1747,6 +1920,8 @@ fn build_active_source_controls(
         },
         Some(send_control),
         Some(&phonecam_controls),
+        Some(&phonecam_settings),
+        Some(save_v4l2_control),
     );
     append_source_offset_control(panel, &tiles, index);
 }
@@ -2106,11 +2281,11 @@ fn snapshot_source(tile: &SourceTile) -> SavedSource {
     // The live device is authoritative only while capture is active. Once
     // stopped, probing may return driver defaults and overwrite the values
     // captured when the source was disabled.
-    if tile.enabled
-        && let Some(SourceKind::Camera { path, .. }) = &tile.kind
-    {
+    if let Some(SourceKind::Camera { path, .. }) = &tile.kind {
         for control in sources::v4l2::probe_controls(path) {
-            saved.controls.insert(control.id, control.value);
+            if tile.enabled || !saved.controls.contains_key(&control.id) {
+                saved.controls.insert(control.id, control.value);
+            }
         }
     }
     saved

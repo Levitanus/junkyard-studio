@@ -31,13 +31,16 @@ pub fn install(
                 Some("Save"),
                 Some("Cancel"),
             );
-            chooser.set_current_name("session.json");
+            chooser.set_current_name("session.vr-session");
+            add_session_filter(&chooser);
             chooser.connect_response({
                 let window = window.clone();
                 let save_session = save_session.clone();
                 move |chooser, response| {
                     if response == gtk4::ResponseType::Accept {
                         if let Some(path) = chooser.file().and_then(|file| file.path()) {
+                            let path = ensure_session_extension(path);
+                            crate::preferences::remember_directory("session-save", path.clone());
                             if let Err(error) = save_session(path) {
                                 show_error(&window, &error);
                             }
@@ -64,12 +67,17 @@ pub fn install(
                 Some("Load"),
                 Some("Cancel"),
             );
+            if let Some(folder) = crate::preferences::last_directory("session-load") {
+                let folder = gio::File::for_path(folder);
+                let _ = chooser.set_current_folder(Some(&folder));
+            }
             chooser.connect_response({
                 let window = window.clone();
                 let load_session = load_session.clone();
                 move |chooser, response| {
                     if response == gtk4::ResponseType::Accept {
                         if let Some(path) = chooser.file().and_then(|file| file.path()) {
+                            crate::preferences::remember_directory("session-load", path.clone());
                             if let Err(error) = load_session(path) {
                                 show_error(&window, &error);
                             }
@@ -80,6 +88,11 @@ pub fn install(
                     chooser.destroy();
                 }
             });
+            add_session_filter(&chooser);
+            if let Some(folder) = crate::preferences::last_directory("session-load") {
+                let folder = gio::File::for_path(folder);
+                let _ = chooser.set_current_folder(Some(&folder));
+            }
             chooser.show();
         }
     });
@@ -91,6 +104,47 @@ pub fn install(
         move |_, _| app.quit()
     });
     app.add_action(&quit);
+}
+
+fn add_session_filter(chooser: &FileChooserNative) {
+    let session_filter = gtk4::FileFilter::new();
+    session_filter.set_name(Some("Video Recorder sessions (*.vr-session)"));
+    session_filter.add_pattern("*.vr-session");
+    chooser.add_filter(&session_filter);
+    let all_files = gtk4::FileFilter::new();
+    all_files.set_name(Some("All files"));
+    all_files.add_pattern("*");
+    chooser.add_filter(&all_files);
+    chooser.set_filter(&session_filter);
+}
+
+fn ensure_session_extension(path: PathBuf) -> PathBuf {
+    if path
+        .extension()
+        .is_some_and(|extension| extension == "vr-session")
+    {
+        path
+    } else {
+        path.with_extension("vr-session")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_session_extension;
+    use std::path::PathBuf;
+
+    #[test]
+    fn session_save_path_gets_the_dedicated_extension() {
+        assert_eq!(
+            ensure_session_extension(PathBuf::from("/tmp/take.json")),
+            PathBuf::from("/tmp/take.vr-session")
+        );
+        assert_eq!(
+            ensure_session_extension(PathBuf::from("/tmp/take.vr-session")),
+            PathBuf::from("/tmp/take.vr-session")
+        );
+    }
 }
 
 pub fn show_error(window: &ApplicationWindow, message: &str) {

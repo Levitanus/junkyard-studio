@@ -21,6 +21,8 @@ pub fn build_source_controls_with_sender(
     on_mode_changed: impl Fn(&CameraMode) + 'static,
     send_control: Option<ControlSender>,
     phonecam_controls: Option<&phonecam::CameraControls>,
+    phonecam_settings: Option<&std::collections::BTreeMap<String, String>>,
+    save_v4l2_control: Option<Rc<dyn Fn(&str, i64)>>,
 ) {
     while let Some(child) = panel.first_child() {
         panel.remove(&child);
@@ -209,10 +211,14 @@ pub fn build_source_controls_with_sender(
                     widget.set_sensitive(!control.inactive && !control.read_only);
                     let control_name = control.id.clone();
                     let control_path = path.clone();
+                    let save_control = save_v4l2_control.clone();
                     widget.connect_toggled(move |widget| {
                         let value = i32::from(widget.is_active());
                         log::debug!("Toggled V4L2 boolean control '{control_name}' to {value}");
                         v4l2::set_control(&control_path, &id, value.into());
+                        if let Some(save) = &save_control {
+                            save(&id, value.into());
+                        }
                     });
                     if control.id == "white_balance_automatic" || is_focus_auto_control(&control.id)
                     {
@@ -261,10 +267,14 @@ pub fn build_source_controls_with_sender(
                         .collect::<Vec<_>>();
                     let control_id = id.clone();
                     let control_path = path.clone();
+                    let save_control = save_v4l2_control.clone();
                     widget.connect_selected_notify(move |widget| {
                         if let Some(value) = values.get(widget.selected() as usize) {
                             log::debug!("Changed V4L2 menu control '{control_id}' to {value}");
                             v4l2::set_control(&control_path, &control_id, *value);
+                            if let Some(save) = &save_control {
+                                save(&control_id, *value);
+                            }
                         }
                     });
                     if is_exposure_auto_control(&control.id) {
@@ -324,10 +334,14 @@ pub fn build_source_controls_with_sender(
                     let step = control.step.max(1);
                     let control_id = id.clone();
                     let control_path = path.clone();
+                    let save_control = save_v4l2_control.clone();
                     widget.connect_value_changed(move |widget| {
                         let value = quantize_control_value(widget.value(), minimum, maximum, step);
                         log::debug!("Changed V4L2 numeric control '{control_id}' to {value}");
                         v4l2::set_control(&control_path, &control_id, value);
+                        if let Some(save) = &save_control {
+                            save(&control_id, value);
+                        }
                     });
                     if has_related_auto {
                         widget.set_sensitive(!control.read_only);
@@ -452,7 +466,7 @@ pub fn build_source_controls_with_sender(
                 return;
             };
             let controls = phonecam_controls.cloned().unwrap_or_default();
-            build_phonecam_controls(panel, &send, &controls);
+            build_phonecam_controls(panel, &send, &controls, phonecam_settings);
         }
         SourceKind::PhoneDisplay { .. } => panel.append(&Label::new(Some(
             "scrcpy display mirroring; this source does not expose phone camera controls.",
@@ -518,7 +532,14 @@ fn build_phonecam_controls(
     panel: &GtkBox,
     send: &ControlSender,
     controls: &phonecam::CameraControls,
+    settings: Option<&std::collections::BTreeMap<String, String>>,
 ) {
+    let settings = settings.cloned().unwrap_or_default();
+    let settings = if settings.contains_key("reset") {
+        std::collections::BTreeMap::new()
+    } else {
+        settings
+    };
     if controls.is_empty() {
         panel.append(&Label::new(Some(
             "The phone did not report manual camera controls (older companion app).",
@@ -529,7 +550,12 @@ fn build_phonecam_controls(
     // Exposure: auto (EV compensation) vs manual ISO + shutter.
     if controls.iso.is_some() || controls.exposure.is_some() {
         let auto = CheckButton::with_label("Auto exposure");
-        auto.set_active(true);
+        let manual_exposure = settings.contains_key("iso")
+            || settings.contains_key("exposure")
+            || settings
+                .get("auto_exposure")
+                .is_some_and(|value| value == "manual");
+        auto.set_active(!manual_exposure);
         panel.append(&auto);
         if let Some((min, max, step)) = controls.ev {
             let row = GtkBox::new(Orientation::Horizontal, 8);
@@ -543,7 +569,10 @@ fn build_phonecam_controls(
             scale.set_hexpand(true);
             scale.set_draw_value(true);
             scale.set_digits(1);
-            scale.set_value(0.0);
+            let saved_ev = settings
+                .get("auto_exposure")
+                .and_then(|value| value.parse::<f64>().ok());
+            scale.set_value(saved_ev.unwrap_or(0.0) * step);
             {
                 let send = SendGuard(Rc::clone(send));
                 scale.connect_value_changed(move |scale| {
@@ -560,6 +589,8 @@ fn build_phonecam_controls(
                     scale.set_sensitive(button.is_active());
                     if button.is_active() {
                         send.send("auto_exposure", "0");
+                    } else {
+                        send.send("auto_exposure", "manual");
                     }
                 });
             }
@@ -576,7 +607,13 @@ fn build_phonecam_controls(
             scale.set_hexpand(true);
             scale.set_draw_value(true);
             scale.set_digits(0);
-            scale.set_sensitive(false);
+            scale.set_value(
+                settings
+                    .get("iso")
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .unwrap_or(min as f64),
+            );
+            scale.set_sensitive(manual_exposure);
             {
                 let send = SendGuard(Rc::clone(send));
                 scale.connect_value_changed(move |scale| {
@@ -605,15 +642,22 @@ fn build_phonecam_controls(
             );
             scale.set_hexpand(true);
             scale.set_draw_value(false);
-            scale.set_sensitive(false);
-            scale.set_tooltip_text(Some("Choose a standard shutter speed"));
-            let speed_label = Label::new(None);
-            speed_label.set_width_chars(7);
-            speed_label.set_xalign(1.0);
             let initial_index = speeds
                 .iter()
                 .position(|speed| *speed == 20_000_000)
                 .unwrap_or_else(|| speeds.len().saturating_sub(1) / 2);
+            scale.set_value(
+                settings
+                    .get("exposure")
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .and_then(|saved| speeds.iter().position(|speed| *speed == saved))
+                    .unwrap_or(initial_index) as f64,
+            );
+            scale.set_sensitive(manual_exposure);
+            scale.set_tooltip_text(Some("Choose a standard shutter speed"));
+            let speed_label = Label::new(None);
+            speed_label.set_width_chars(7);
+            speed_label.set_xalign(1.0);
             scale.set_value(initial_index as f64);
             speed_label.set_text(&format_shutter_speed(speeds[initial_index]));
             {
@@ -642,7 +686,9 @@ fn build_phonecam_controls(
     // Focus: continuous AF vs manual distance.
     if let Some((min, max)) = controls.focus {
         let auto = CheckButton::with_label("Autofocus");
-        auto.set_active(true);
+        let manual_focus = settings.contains_key("focus")
+            || settings.get("af").is_some_and(|value| value == "off");
+        auto.set_active(!manual_focus);
         panel.append(&auto);
         let row = GtkBox::new(Orientation::Horizontal, 8);
         row.append(&Label::new(Some("Focus")));
@@ -650,7 +696,13 @@ fn build_phonecam_controls(
         scale.set_hexpand(true);
         scale.set_draw_value(true);
         scale.set_digits(1);
-        scale.set_sensitive(false);
+        scale.set_value(
+            settings
+                .get("focus")
+                .and_then(|value| value.parse::<f64>().ok())
+                .unwrap_or(min),
+        );
+        scale.set_sensitive(manual_focus);
         scale.set_tooltip_text(Some("Focus distance in diopters (1/m)"));
         {
             let send = SendGuard(Rc::clone(send));
@@ -663,12 +715,15 @@ fn build_phonecam_controls(
         panel.append(&row);
         {
             let send = SendGuard(Rc::clone(send));
+            let mode_send = send.clone();
             auto.connect_toggled({
                 let scale = scale.clone();
                 move |button| {
                     scale.set_sensitive(!button.is_active());
                     if button.is_active() {
-                        send.send("af", "continuous");
+                        mode_send.send("af", "continuous");
+                    } else {
+                        send.send("af", "off");
                     }
                 }
             });
@@ -685,6 +740,11 @@ fn build_phonecam_controls(
         let row = GtkBox::new(Orientation::Horizontal, 8);
         row.append(&Label::new(Some("White balance")));
         let selector = DropDown::new(Some(StringList::new(&names)), None::<gtk4::Expression>);
+        if let Some(saved) = settings.get("awb")
+            && let Some(position) = controls.awb_modes.iter().position(|mode| mode == saved)
+        {
+            selector.set_selected(position as u32);
+        }
         {
             let modes = controls.awb_modes.clone();
             let send = SendGuard(Rc::clone(send));
@@ -706,6 +766,12 @@ fn build_phonecam_controls(
         scale.set_draw_value(true);
         scale.set_digits(0);
         scale.set_value(6500.0);
+        if let Some(value) = settings
+            .get("wb_temp")
+            .and_then(|value| value.parse::<f64>().ok())
+        {
+            scale.set_value(value);
+        }
         scale.set_tooltip_text(Some(
             "Approximate manual white-balance temperature; moving this slider switches AWB off.",
         ));
@@ -726,6 +792,12 @@ fn build_phonecam_controls(
         tint.set_draw_value(true);
         tint.set_digits(0);
         tint.set_value(0.0);
+        if let Some(value) = settings
+            .get("wb_tint")
+            .and_then(|value| value.parse::<f64>().ok())
+        {
+            tint.set_value(value);
+        }
         tint.set_tooltip_text(Some(
             "Green ↔ magenta fine adjustment; moving this slider switches auto white balance off.",
         ));
@@ -747,7 +819,12 @@ fn build_phonecam_controls(
         scale.set_hexpand(true);
         scale.set_draw_value(true);
         scale.set_digits(1);
-        scale.set_value(min);
+        scale.set_value(
+            settings
+                .get("zoom")
+                .and_then(|value| value.parse::<f64>().ok())
+                .unwrap_or(min),
+        );
         {
             let send = SendGuard(Rc::clone(send));
             scale.connect_value_changed(move |scale| {
@@ -768,6 +845,11 @@ fn build_phonecam_controls(
         let row = GtkBox::new(Orientation::Horizontal, 8);
         row.append(&Label::new(Some("Scene")));
         let selector = DropDown::new(Some(StringList::new(&names)), None::<gtk4::Expression>);
+        if let Some(saved) = settings.get("scene")
+            && let Some(position) = controls.scene_modes.iter().position(|mode| mode == saved)
+        {
+            selector.set_selected(position as u32);
+        }
         {
             let modes = controls.scene_modes.clone();
             let send = SendGuard(Rc::clone(send));
@@ -790,6 +872,11 @@ fn build_phonecam_controls(
         let row = GtkBox::new(Orientation::Horizontal, 8);
         row.append(&Label::new(Some("Effect")));
         let selector = DropDown::new(Some(StringList::new(&names)), None::<gtk4::Expression>);
+        if let Some(saved) = settings.get("effect")
+            && let Some(position) = controls.effect_modes.iter().position(|mode| mode == saved)
+        {
+            selector.set_selected(position as u32);
+        }
         {
             let modes = controls.effect_modes.clone();
             let send = SendGuard(Rc::clone(send));
@@ -805,6 +892,7 @@ fn build_phonecam_controls(
 
     if controls.torch {
         let torch = CheckButton::with_label("Torch (LED on)");
+        torch.set_active(settings.get("torch").is_some_and(|value| value == "1"));
         {
             let send = SendGuard(Rc::clone(send));
             torch.connect_toggled(move |button| {

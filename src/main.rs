@@ -1,6 +1,7 @@
 use gtk4::{Application, glib, prelude::*};
 
 mod actions;
+mod preferences;
 mod session;
 #[cfg(test)]
 #[path = "sources/tests.rs"]

@@ -62,7 +62,6 @@ struct RecordingBranch {
     bin: gst::Bin,
     tee: gst::Element,
     tee_pad: gst::Pad,
-    bin_sink: gst::Pad,
     eos: Receiver<()>,
     eos_sent: bool,
     eos_received: bool,
@@ -504,7 +503,6 @@ fn attach_recording_branch(
         bin: branch,
         tee: tee.clone(),
         tee_pad: src,
-        bin_sink,
         eos: eos_rx,
         eos_sent: false,
         eos_received: false,
@@ -512,6 +510,19 @@ fn attach_recording_branch(
 }
 
 fn remove_recording_branch(branch: RecordingBranch) {
+    let (idle_tx, idle_rx) = mpsc::channel();
+    let idle_probe = branch
+        .tee_pad
+        .add_probe(gst::PadProbeType::IDLE, move |_, _| {
+            let _ = idle_tx.send(());
+            gst::PadProbeReturn::Ok
+        });
+    if idle_probe.is_some() && idle_rx.recv_timeout(Duration::from_secs(3)).is_err() {
+        log::warn!(
+            "Timed out waiting for recording tee pad {} to become idle",
+            branch.tee_pad.name()
+        );
+    }
     if let Err(error) = branch.bin.set_state(gst::State::Null) {
         log::warn!("Could not stop recording branch: {error}");
     }
@@ -522,6 +533,9 @@ fn remove_recording_branch(branch: RecordingBranch) {
         log::warn!("Could not unlink recording branch from tee: {error:?}");
     }
     branch.tee.release_request_pad(&branch.tee_pad);
+    if let Some(probe) = idle_probe {
+        branch.tee_pad.remove_probe(probe);
+    }
     if let Err(error) = branch.pipeline.remove(&branch.bin) {
         log::warn!("Could not remove recording branch from pipeline: {error}");
     }
@@ -530,7 +544,7 @@ fn remove_recording_branch(branch: RecordingBranch) {
 fn finish_branch(mut branch: RecordingBranch, timeout: Duration) -> Result<(), String> {
     let mut failure = None;
     if !branch.eos_sent {
-        if branch.bin_sink.send_event(gst::event::Eos::new()) {
+        if branch.tee_pad.push_event(gst::event::Eos::new()) {
             log::debug!("EOS queued for recording branch {}", branch.tee_pad.name());
             branch.eos_sent = true;
         } else {
@@ -568,7 +582,7 @@ fn finish_branches(branches: &mut Vec<RecordingBranch>) -> Vec<(String, String)>
     let mut failures = Vec::new();
     for branch in branches.iter_mut() {
         if !branch.eos_sent {
-            if branch.bin_sink.send_event(gst::event::Eos::new()) {
+            if branch.tee_pad.push_event(gst::event::Eos::new()) {
                 branch.eos_sent = true;
                 log::debug!(
                     "EOS queued for {} ({})",
@@ -1222,5 +1236,135 @@ mod tests {
         assert!(output.metadata().unwrap().len() > 0);
         assert!(!directory.join("test.mov.recovery").exists());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn removing_recording_branch_does_not_fail_source_pipeline() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        gst::init().expect("GStreamer should initialize");
+        let pipeline = gst::parse::launch(
+            "videotestsrc is-live=true ! tee name=recording_tee recording_tee. ! queue ! fakesink name=preview_sink sync=false",
+        )
+        .expect("test source pipeline should parse")
+        .downcast::<gst::Pipeline>()
+        .expect("test description should create a pipeline");
+        let tee = pipeline
+            .by_name("recording_tee")
+            .expect("recording tee should exist");
+        let preview_sink = pipeline
+            .by_name("preview_sink")
+            .expect("preview sink should exist");
+        let preview_pad = preview_sink
+            .static_pad("sink")
+            .expect("preview sink should have a sink pad");
+        let preview_buffers = Arc::new(AtomicUsize::new(0));
+        let counter = preview_buffers.clone();
+        preview_pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        });
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("source pipeline should start");
+        let (result, state, _) = pipeline.state(gst::ClockTime::from_seconds(5));
+        result.expect("source pipeline should reach PLAYING");
+        assert_eq!(state, gst::State::Playing);
+
+        let branch = attach_recording_branch(
+            &pipeline,
+            &tee,
+            "queue ! fakesink name=record_sink sync=false",
+            false,
+            "test-source",
+            None,
+        )
+        .expect("recording branch should attach");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(finish_branches(&mut vec![branch]).is_empty());
+        std::thread::sleep(Duration::from_millis(200));
+
+        let bus = pipeline.bus().expect("pipeline should have a bus");
+        let error = bus.pop_filtered(&[gst::MessageType::Error]);
+        assert!(
+            error.is_none(),
+            "removing a recording branch must not post a pipeline error: {:?}",
+            error.map(|message| format!("{:?}", message.view()))
+        );
+        let before = preview_buffers.load(Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut after = before;
+        while after <= before && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            after = preview_buffers.load(Ordering::Relaxed);
+        }
+        assert!(
+            after > before,
+            "preview branch must keep receiving buffers after recording branch removal"
+        );
+        let (result, state, _) = pipeline.state(gst::ClockTime::from_seconds(2));
+        result.expect("source pipeline state query should succeed");
+        assert_eq!(state, gst::State::Playing);
+        pipeline
+            .set_state(gst::State::Null)
+            .expect("test source pipeline should stop");
+    }
+
+    #[test]
+    fn source_pipeline_survives_repeated_recording_cycles() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        gst::init().expect("GStreamer should initialize");
+        let pipeline = gst::parse::launch(
+            "videotestsrc is-live=true ! tee name=capture_tee capture_tee. ! queue ! fakesink name=preview_sink sync=false",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let tee = pipeline.by_name("capture_tee").unwrap();
+        let sink = pipeline.by_name("preview_sink").unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        sink.static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                observed.fetch_add(1, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            });
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let (result, state, _) = pipeline.state(gst::ClockTime::from_seconds(5));
+        result.unwrap();
+        assert_eq!(state, gst::State::Playing);
+
+        for cycle in 0..3 {
+            let branch = attach_recording_branch(
+                &pipeline,
+                &tee,
+                "queue ! fakesink name=record_sink sync=false",
+                false,
+                &format!("source-{cycle}"),
+                None,
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            finish_branch(branch, Duration::from_secs(2)).unwrap();
+            let before = count.load(Ordering::Relaxed);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while count.load(Ordering::Relaxed) == before && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                count.load(Ordering::Relaxed) > before,
+                "preview flow stopped after cycle {cycle}"
+            );
+            assert_eq!(pipeline.state(gst::ClockTime::ZERO).1, gst::State::Playing);
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
     }
 }

@@ -3,9 +3,14 @@ use std::{
     io,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver},
+    },
     time::Duration,
 };
+
+use crate::actions::recovery::{RecordingFile, RecordingManifest, manifest_path, write_manifest};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -15,7 +20,13 @@ pub struct Source {
     pub pipeline: gst::Pipeline,
     pub tee: gst::Element,
     pub is_audio: bool,
-    pub video_format: Option<crate::sources::gstreamer::RecordingVideoFormat>,
+    /// The source's normalized placement on the take timeline.
+    pub timeline_offset_ms: i64,
+    /// Frame rate used for the source's MOV SMPTE timecode track, if supported.
+    pub timecode_fps: Option<gst::Fraction>,
+    /// Codec stream available at the source tee; may differ from output container codec.
+    pub recording_video_format: Option<crate::sources::gstreamer::RecordingVideoFormat>,
+    /// Native recorder configuration used for Android display capture.
     pub native_scrcpy: Option<crate::sources::scrcpy::Config>,
 }
 
@@ -23,14 +34,30 @@ pub struct Session {
     branches: Vec<RecordingBranch>,
     native_recordings: Vec<NativeRecordingFile>,
     files: Vec<PathBuf>,
+    source_keys: Vec<String>,
     started: std::time::Instant,
+    manifest_path: PathBuf,
+    manifest: RecordingManifest,
+    manifest_timecode_ranges: Vec<(
+        String,
+        gst::Fraction,
+        Arc<Mutex<crate::sources::gstreamer::TimecodeRange>>,
+    )>,
 }
 
 struct NativeRecordingFile {
+    source_key: String,
     recording: crate::sources::scrcpy::NativeRecording,
+    timeline_offset_ms: i64,
+    /// Monotonic instant paired with the session clock's take-start running time.
+    session_start: std::time::Instant,
+    timecode_range: Arc<Mutex<crate::sources::gstreamer::TimecodeRange>>,
+    /// Drift probe on the preview stream (same phone clock as the native file).
+    drift_probe: Option<(gst::Pad, gst::PadProbeId)>,
 }
 
 struct RecordingBranch {
+    source_key: String,
     pipeline: gst::Pipeline,
     bin: gst::Bin,
     tee: gst::Element,
@@ -41,16 +68,276 @@ struct RecordingBranch {
     eos_received: bool,
 }
 
+struct TimecodeProbeConfig {
+    fps: gst::Fraction,
+    clock: gst::Clock,
+    base_time: gst::ClockTime,
+    recording_start_running_ns: u64,
+    configured_offset_ms: i64,
+    timecode_start_frame: u64,
+    range: Arc<Mutex<crate::sources::gstreamer::TimecodeRange>>,
+}
+
 impl Session {
     pub fn files(&self) -> &[PathBuf] {
         &self.files
     }
 
-    pub fn check_health(&mut self) -> Result<(), String> {
-        for native in &mut self.native_recordings {
-            native.recording.check()?;
+    pub fn check_health(&mut self) -> Vec<(String, String)> {
+        let mut failures = Vec::new();
+        for branch in &self.branches {
+            if let Some(message) = branch
+                .pipeline
+                .bus()
+                .and_then(|bus| bus.pop_filtered(&[gst::MessageType::Error]))
+            {
+                let detail = match message.view() {
+                    gst::MessageView::Error(error) => error.error().to_string(),
+                    _ => "GStreamer source pipeline failed".into(),
+                };
+                failures.push((branch.source_key.clone(), detail));
+            }
         }
+        for native in &mut self.native_recordings {
+            if let Err(error) = native.recording.check() {
+                failures.push((native.source_key.clone(), error));
+            }
+        }
+        failures
+    }
+
+    pub fn has_active_sources(&self) -> bool {
+        !self.source_keys.is_empty()
+    }
+
+    pub fn finish_source(&mut self, source_key: &str, error: Option<String>) -> Result<(), String> {
+        if let Some(index) = self
+            .branches
+            .iter()
+            .position(|branch| branch.source_key == source_key)
+        {
+            let branch = self.branches.remove(index);
+            if let Err(finalize_error) = finish_branch(branch, Duration::from_secs(3)) {
+                log::warn!(
+                    "Could not cleanly finalize failed source '{source_key}': {finalize_error}"
+                );
+                let combined = error.map_or(finalize_error.clone(), |source_error| {
+                    format!("{source_error}; {finalize_error}")
+                });
+                self.set_file_status(source_key, "finalization_failed", Some(combined))?;
+                self.capture_timecode_range(source_key);
+                self.manifest.status = "partial".into();
+                write_manifest(&self.manifest_path, &self.manifest)?;
+                self.source_keys.retain(|key| key != source_key);
+                return Ok(());
+            }
+        }
+        if let Some(index) = self
+            .native_recordings
+            .iter()
+            .position(|recording| recording.source_key == source_key)
+        {
+            let mut native = self.native_recordings.remove(index);
+            let finish_result = native.recording.finish();
+            self.finalize_native_timecode(&mut native);
+            if let Err(finalize_error) = finish_result {
+                log::warn!(
+                    "Could not cleanly finalize native scrcpy recording for '{source_key}': {finalize_error}"
+                );
+                let combined = error.map_or(finalize_error.clone(), |source_error| {
+                    format!("{source_error}; {finalize_error}")
+                });
+                self.set_file_status(source_key, "finalization_failed", Some(combined))?;
+                self.manifest.status = "partial".into();
+                write_manifest(&self.manifest_path, &self.manifest)?;
+                self.source_keys.retain(|key| key != source_key);
+                return Ok(());
+            }
+        }
+        if !self.source_keys.iter().any(|key| key == source_key) {
+            return Ok(());
+        }
+        self.set_file_status(
+            source_key,
+            if error.is_some() {
+                "source_failed"
+            } else {
+                "clean"
+            },
+            error,
+        )?;
+        self.capture_timecode_range(source_key);
+        self.manifest.status = "partial".into();
+        write_manifest(&self.manifest_path, &self.manifest)?;
+        self.source_keys.retain(|key| key != source_key);
         Ok(())
+    }
+
+    fn set_file_status(
+        &mut self,
+        source_key: &str,
+        status: &str,
+        error: Option<String>,
+    ) -> Result<(), String> {
+        let Some(file) = self
+            .manifest
+            .files
+            .iter_mut()
+            .find(|file| file.source_key == source_key)
+        else {
+            return Err(format!("No recording file found for source '{source_key}'"));
+        };
+        file.status = status.into();
+        file.error = error;
+        write_manifest(&self.manifest_path, &self.manifest)
+    }
+
+    /// Places a finished native scrcpy MKV on the session timeline: its PTS 0 is
+    /// the observed capture-start instant. The MKV is stream-copied into a MOV
+    /// with a `tmcd` track (what Resolve reads) and drift-corrected timestamps.
+    /// The original MKV is kept untouched.
+    fn finalize_native_timecode(&mut self, native: &mut NativeRecordingFile) {
+        if let Some((pad, probe)) = native.drift_probe.take() {
+            pad.remove_probe(probe);
+        }
+        let (capture_start, observed) = native.recording.capture_start();
+        let capture_after_start_ns = if capture_start >= native.session_start {
+            capture_start
+                .duration_since(native.session_start)
+                .as_nanos() as i128
+        } else {
+            -(native
+                .session_start
+                .duration_since(capture_start)
+                .as_nanos() as i128)
+        };
+        let start_frame = crate::sources::gstreamer::native_start_frame(
+            capture_after_start_ns,
+            native.timeline_offset_ms,
+        );
+        let (drift_ppm, scale, residual, samples) = native
+            .timecode_range
+            .lock()
+            .map(|range| {
+                (
+                    range.drift_ppm,
+                    range.drift_scale,
+                    range.max_sync_residual_ns,
+                    range.drift_sample_count,
+                )
+            })
+            .unwrap_or_default();
+        log::info!(
+            "Native scrcpy '{}' first frame at +{:.3}s after take start ({}), offset {} ms, start frame {start_frame}, phone clock drift {:?} ppm",
+            native.source_key,
+            capture_after_start_ns as f64 / 1e9,
+            if observed {
+                "observed server marker"
+            } else {
+                "process launch fallback"
+            },
+            native.timeline_offset_ms,
+            drift_ppm
+        );
+        let source = native.recording.path().to_path_buf();
+        let timecoded = source.with_extension("mov");
+        let remux = if native.recording.codec() != "h264" {
+            Err(format!(
+                "Timecoded MOV remux supports H.264 only (scrcpy used {})",
+                native.recording.codec()
+            ))
+        } else if timecoded.exists() {
+            Err(format!(
+                "Refusing to overwrite existing '{}'",
+                timecoded.display()
+            ))
+        } else {
+            crate::sources::gstreamer::remux_native_to_timecoded_mov(
+                &source,
+                &timecoded,
+                start_frame,
+                scale,
+            )
+        };
+        let Some(file) = self
+            .manifest
+            .files
+            .iter_mut()
+            .find(|file| file.source_key == native.source_key)
+        else {
+            return;
+        };
+        file.timecode_rate = Some("30/1".into());
+        file.drift_ppm = drift_ppm;
+        file.max_sync_residual_ns = residual;
+        file.drift_sample_count = samples;
+        file.timecode_basis = Some(
+            if observed {
+                "native_capture_start_marker_plus_phone_clock_fit"
+            } else {
+                "native_process_launch_estimate"
+            }
+            .into(),
+        );
+        match remux {
+            Ok(result) => {
+                log::info!(
+                    "Wrote timecoded native MOV '{}' ({} frames)",
+                    timecoded.display(),
+                    result.frames
+                );
+                file.timecode_start =
+                    Some(format_smpte(result.start_frame, gst::Fraction::new(30, 1)));
+                file.timecode_end = Some(format_smpte(result.end_frame, gst::Fraction::new(30, 1)));
+                file.timecoded = Some(timecoded.clone());
+                file.timecode_error = None;
+                self.files.push(timecoded);
+            }
+            Err(error) => {
+                log::warn!(
+                    "Could not write timecoded MOV for '{}': {error}",
+                    native.source_key
+                );
+                if timecoded.exists() && !self.files.contains(&timecoded) {
+                    let _ = fs::remove_file(&timecoded);
+                }
+                file.timecode_start = Some(format_smpte(start_frame, gst::Fraction::new(30, 1)));
+                file.timecode_error = Some(error);
+            }
+        }
+    }
+
+    fn capture_timecode_range(&mut self, source_key: &str) {
+        for (key, _fps, range) in &self.manifest_timecode_ranges {
+            if key != source_key {
+                continue;
+            }
+            let Ok(range) = range.lock() else {
+                return;
+            };
+            let (Some(start), Some(end_exclusive)) = (range.start_frame, range.end_frame_exclusive)
+            else {
+                return;
+            };
+            if let Some(file) = self
+                .manifest
+                .files
+                .iter_mut()
+                .find(|file| file.source_key == source_key)
+            {
+                file.timecode_start = Some(format_smpte(start, gst::Fraction::new(30, 1)));
+                file.timecode_end = Some(format_smpte(
+                    end_exclusive.saturating_sub(1),
+                    gst::Fraction::new(30, 1),
+                ));
+                file.timecode_rate = Some("30/1".into());
+                file.timecode_basis = Some("shared_session_clock_mapped_source_pts".into());
+                file.drift_ppm = range.drift_ppm;
+                file.max_sync_residual_ns = range.max_sync_residual_ns;
+                file.drift_sample_count = range.drift_sample_count;
+            }
+            return;
+        }
     }
 }
 
@@ -69,7 +356,7 @@ fn timestamp_name() -> String {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_secs()
+            .as_nanos()
     )
 }
 
@@ -92,6 +379,17 @@ fn safe_name(value: &str) -> String {
     }
 }
 
+fn format_smpte(frame_index: u64, fps: gst::Fraction) -> String {
+    let nominal_fps = ((fps.numer() + fps.denom() / 2) / fps.denom()).max(1) as u64;
+    let frames_per_day = nominal_fps * 24 * 60 * 60;
+    let frames = frame_index % frames_per_day;
+    let hours = frames / (nominal_fps * 60 * 60);
+    let minutes = (frames / (nominal_fps * 60)) % 60;
+    let seconds = (frames / nominal_fps) % 60;
+    let frame = frames % nominal_fps;
+    format!("{hours:02}:{minutes:02}:{seconds:02}:{frame:02}")
+}
+
 fn storage_free(path: &Path) -> io::Result<u64> {
     let existing = path.ancestors().find(|path| path.exists()).unwrap_or(path);
     let cpath = std::ffi::CString::new(existing.as_os_str().as_bytes())
@@ -108,12 +406,64 @@ fn attach_recording_branch(
     pipeline: &gst::Pipeline,
     tee: &gst::Element,
     description: &str,
+    robust_mov: bool,
+    source_key: &str,
+    timecode: Option<TimecodeProbeConfig>,
 ) -> Result<RecordingBranch, String> {
     log::debug!("Adding recording branch: {description}");
     let branch = gst::parse::bin_from_description(description, true).map_err(|error| {
         log::error!("Could not parse recording branch: {error}");
         error.to_string()
     })?;
+    if robust_mov {
+        let mux = branch
+            .by_name("record_mux")
+            .ok_or_else(|| "Robust MOV branch has no record_mux element".to_string())?;
+        for property in [
+            "reserved-max-duration",
+            "reserved-moov-update-period",
+            "reserved-bytes-per-sec",
+        ] {
+            if mux.find_property(property).is_none() {
+                return Err(format!(
+                    "Installed qtmux does not support required robust-MOV property '{property}'"
+                ));
+            }
+        }
+        mux.set_property(
+            "reserved-max-duration",
+            gst::ClockTime::from_seconds(60 * 60).nseconds(),
+        );
+        mux.set_property(
+            "reserved-moov-update-period",
+            gst::ClockTime::from_seconds(5).nseconds(),
+        );
+        mux.set_property("reserved-bytes-per-sec", 550u32);
+        if mux.find_property("start-time-selection").is_some() {
+            mux.set_property_from_str("start-time-selection", "zero");
+        }
+        if mux.find_property("force-create-timecode-trak").is_some() {
+            mux.set_property("force-create-timecode-trak", true);
+        }
+    }
+    if let Some(timecode) = timecode {
+        let mux = branch
+            .by_name("record_mux")
+            .ok_or_else(|| "Timecoded MOV branch has no qtmux".to_string())?;
+        let video_pad = mux
+            .static_pad("video_0")
+            .ok_or_else(|| "Timecoded MOV qtmux has no video pad".to_string())?;
+        crate::sources::gstreamer::attach_timecode_probe(
+            &video_pad,
+            timecode.fps,
+            timecode.clock,
+            timecode.base_time,
+            timecode.recording_start_running_ns,
+            timecode.configured_offset_ms,
+            timecode.timecode_start_frame,
+            timecode.range,
+        )?;
+    }
     pipeline.add(&branch).map_err(|error| {
         log::error!("Could not add recording branch to pipeline: {error}");
         error.to_string()
@@ -149,6 +499,7 @@ fn attach_recording_branch(
         gst::PadProbeReturn::Ok
     });
     Ok(RecordingBranch {
+        source_key: source_key.to_string(),
         pipeline: pipeline.clone(),
         bin: branch,
         tee: tee.clone(),
@@ -176,47 +527,82 @@ fn remove_recording_branch(branch: RecordingBranch) {
     }
 }
 
-fn finish_branches(branches: &mut Vec<RecordingBranch>) -> Result<(), String> {
-    log::info!(
-        "Sending downstream EOS to {} recording branch(es)",
-        branches.len()
-    );
-    for branch in branches.iter_mut() {
-        if !branch.eos_sent && !branch.bin_sink.send_event(gst::event::Eos::new()) {
-            log::warn!(
-                "Could not send EOS to recording branch on {}",
-                branch.tee_pad.name()
-            );
-        } else {
+fn finish_branch(mut branch: RecordingBranch, timeout: Duration) -> Result<(), String> {
+    let mut failure = None;
+    if !branch.eos_sent {
+        if branch.bin_sink.send_event(gst::event::Eos::new()) {
             log::debug!("EOS queued for recording branch {}", branch.tee_pad.name());
             branch.eos_sent = true;
+        } else {
+            failure = Some(format!(
+                "Could not send EOS to recording branch {} ({})",
+                branch.tee_pad.name(),
+                branch.source_key
+            ));
         }
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    let mut failed = Vec::new();
-    for branch in branches.iter_mut().filter(|branch| !branch.eos_received) {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if branch.eos.recv_timeout(remaining).is_ok() {
+    if failure.is_none() && !branch.eos_received {
+        if branch.eos.recv_timeout(timeout).is_ok() {
             log::debug!(
                 "EOS reached recording filesink on {}",
                 branch.tee_pad.name()
             );
             branch.eos_received = true;
         } else {
-            failed.push(branch.tee_pad.name().to_string());
+            failure = Some(format!(
+                "Timed out waiting for recording branch {} ({}) to finalize",
+                branch.tee_pad.name(),
+                branch.source_key
+            ));
         }
     }
-    if !failed.is_empty() {
-        // Keep the muxers and the session handles alive so the user can retry finalization.
-        return Err(format!(
-            "Timed out waiting for recording branches to finalize: {}",
-            failed.join(", ")
-        ));
+    remove_recording_branch(branch);
+    failure.map_or(Ok(()), Err)
+}
+
+fn finish_branches(branches: &mut Vec<RecordingBranch>) -> Vec<(String, String)> {
+    log::info!(
+        "Sending downstream EOS to {} recording branch(es)",
+        branches.len()
+    );
+    let mut failures = Vec::new();
+    for branch in branches.iter_mut() {
+        if !branch.eos_sent {
+            if branch.bin_sink.send_event(gst::event::Eos::new()) {
+                branch.eos_sent = true;
+                log::debug!(
+                    "EOS queued for {} ({})",
+                    branch.tee_pad.name(),
+                    branch.source_key
+                );
+            } else {
+                failures.push((
+                    branch.source_key.clone(),
+                    format!("Could not send EOS to {}", branch.tee_pad.name()),
+                ));
+            }
+        }
     }
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
     for branch in branches.drain(..) {
+        let key = branch.source_key.clone();
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let result = if branch.eos_sent && branch.eos.recv_timeout(remaining).is_ok() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Timed out waiting for {} EOS",
+                branch.tee_pad.name()
+            ))
+        };
         remove_recording_branch(branch);
+        if let Err(error) = result
+            && !failures.iter().any(|(failed_key, _)| failed_key == &key)
+        {
+            failures.push((key, error));
+        }
     }
-    Ok(())
+    failures
 }
 
 fn recording_branch_description(
@@ -230,9 +616,11 @@ fn recording_branch_description(
         ))
     } else {
         let encoded: String = match video_format {
-            Some(crate::sources::gstreamer::RecordingVideoFormat::H264)
-            | Some(crate::sources::gstreamer::RecordingVideoFormat::Jpeg) => {
-                "queue ! matroskamux".into()
+            Some(crate::sources::gstreamer::RecordingVideoFormat::H264) => {
+                "queue ! identity single-segment=true ! h264parse config-interval=-1 ! video/x-h264,stream-format=avc,alignment=au ! qtmux name=record_mux".into()
+            }
+            Some(crate::sources::gstreamer::RecordingVideoFormat::Jpeg) => {
+                "queue ! image/jpeg ! qtmux name=record_mux".into()
             }
             None => "queue ! videoconvert ! video/x-raw,format=I420 ! matroskamux".into(),
         };
@@ -240,6 +628,16 @@ fn recording_branch_description(
             "{encoded} ! filesink name=record_sink location=\"{escaped_path}\""
         ))
     }
+}
+
+fn is_qt_mov_source(video_format: Option<crate::sources::gstreamer::RecordingVideoFormat>) -> bool {
+    matches!(
+        video_format,
+        Some(
+            crate::sources::gstreamer::RecordingVideoFormat::Jpeg
+                | crate::sources::gstreamer::RecordingVideoFormat::H264
+        )
+    )
 }
 
 pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> {
@@ -252,6 +650,9 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
         sources.len(),
         directory.display()
     );
+    for report in crate::actions::recovery::recover_pending(&directory) {
+        log::warn!("{report}");
+    }
     let free = storage_free(&directory).map_err(|error| {
         log::error!(
             "Could not check output storage at '{}': {error}",
@@ -289,11 +690,45 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
         })?;
 
     let stamp = timestamp_name();
+    let session_id = stamp.clone();
+    let manifest_file = manifest_path(&directory, &session_id);
+    let mut manifest = RecordingManifest {
+        version: 3,
+        session_id: session_id.clone(),
+        status: "recording".into(),
+        timeline_origin_offset_ms: 0,
+        files: Vec::new(),
+    };
+    write_manifest(&manifest_file, &manifest)?;
+    let reference_pipeline = &sources[0].pipeline;
+    let reference_clock = reference_pipeline
+        .clock()
+        .ok_or_else(|| "Recording source has no shared session clock".to_string())?;
+    let reference_base_time = reference_pipeline
+        .base_time()
+        .ok_or_else(|| "Recording source has no shared session base time".to_string())?;
+    // Take start: session timecode 00:00:00:00 for every output. The GStreamer
+    // running time and a monotonic Instant are sampled together so native
+    // recorders (separate processes) can be placed on the same timeline.
+    let session_start_running_ns = reference_clock
+        .time()
+        .nseconds()
+        .saturating_sub(reference_base_time.nseconds());
+    let session_start_instant = std::time::Instant::now();
     let mut branches: Vec<RecordingBranch> = Vec::new();
     let mut native_recordings: Vec<NativeRecordingFile> = Vec::new();
+    let mut manifest_timecode_ranges = Vec::new();
     let mut files = Vec::new();
     for (index, source) in sources.iter().enumerate() {
-        let suffix = if source.is_audio { "wav" } else { "mkv" };
+        let suffix = if source.is_audio {
+            "wav"
+        } else if source.native_scrcpy.is_some() {
+            "mkv"
+        } else if is_qt_mov_source(source.recording_video_format) {
+            "mov"
+        } else {
+            "mkv"
+        };
         let file = directory.join(format!(
             "{stamp}_{:02}_{}.{}",
             index + 1,
@@ -304,30 +739,84 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
             .to_string_lossy()
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
-        if let Some(config) = &source.native_scrcpy {
-            if file.exists() {
-                if let Err(error) = fs::remove_file(&file) {
-                    for recording in &mut native_recordings {
-                        let _ = recording.recording.finish();
-                    }
-                    for branch in branches {
-                        remove_recording_branch(branch);
-                    }
-                    return Err(format!(
-                        "Could not remove previous native scrcpy output '{}': {error}",
-                        file.display()
-                    ));
-                }
+        let is_qt_mov = is_qt_mov_source(source.recording_video_format);
+        let timecode_range = Arc::new(Mutex::new(
+            crate::sources::gstreamer::TimecodeRange::default(),
+        ));
+        manifest.files.push(RecordingFile {
+            source_key: source.key.clone(),
+            original: file.clone(),
+            recovery: None,
+            recovered: None,
+            status: "recording".into(),
+            error: None,
+            source_offset_ms: source.timeline_offset_ms,
+            timeline_offset_ms: source.timeline_offset_ms,
+            timecode_start: None,
+            timecode_end: None,
+            timecode_rate: None,
+            timecode_basis: None,
+            drift_ppm: None,
+            max_sync_residual_ns: None,
+            drift_sample_count: 0,
+            timecode_error: None,
+            timecoded: None,
+        });
+        write_manifest(&manifest_file, &manifest)?;
+        if file.exists() {
+            for native in &mut native_recordings {
+                let _ = native.recording.finish();
             }
+            for branch in branches {
+                remove_recording_branch(branch);
+            }
+            return Err(format!(
+                "Refusing to overwrite existing recording '{}'",
+                file.display()
+            ));
+        }
+        if let Some(config) = &source.native_scrcpy {
             match crate::sources::scrcpy::start_native_recording(config, file.clone()) {
                 Ok(recording) => {
-                    native_recordings.push(NativeRecordingFile { recording });
+                    // The live preview stream shares the phone clock with the
+                    // native recorder; use it to measure phone-vs-host drift.
+                    let drift_probe = source
+                        .pipeline
+                        .by_name("recording_tee")
+                        .and_then(|tee| tee.static_pad("sink"))
+                        .and_then(|pad| {
+                            let base_time = source.pipeline.base_time()?;
+                            crate::sources::gstreamer::attach_drift_probe(
+                                &pad,
+                                reference_clock.clone(),
+                                base_time,
+                                timecode_range.clone(),
+                            )
+                            .map(|probe| (pad, probe))
+                        });
+                    if drift_probe.is_none() {
+                        log::warn!(
+                            "No preview stream to measure phone clock drift for '{}'",
+                            source.key
+                        );
+                    }
+                    native_recordings.push(NativeRecordingFile {
+                        source_key: source.key.clone(),
+                        recording,
+                        timeline_offset_ms: source.timeline_offset_ms,
+                        session_start: session_start_instant,
+                        timecode_range,
+                        drift_probe,
+                    });
+                    if let Some(entry) = manifest.files.last_mut() {
+                        entry.timecode_rate = Some("30/1".into());
+                    }
                     files.push(file);
                     continue;
                 }
                 Err(error) => {
-                    for recording in &mut native_recordings {
-                        let _ = recording.recording.finish();
+                    for native in &mut native_recordings {
+                        let _ = native.recording.finish();
                     }
                     for branch in branches {
                         remove_recording_branch(branch);
@@ -336,32 +825,74 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
                 }
             }
         }
-        let branch =
-            match recording_branch_description(source.is_audio, source.video_format, &escaped) {
-                Ok(branch) => branch,
-                Err(error) => {
-                    for recording in &mut native_recordings {
-                        let _ = recording.recording.finish();
-                    }
-                    for recording_branch in branches {
-                        remove_recording_branch(recording_branch);
-                    }
-                    return Err(error);
+        let branch = match recording_branch_description(
+            source.is_audio,
+            source.recording_video_format,
+            &escaped,
+        ) {
+            Ok(branch) => branch,
+            Err(error) => {
+                for recording_branch in branches {
+                    remove_recording_branch(recording_branch);
                 }
-            };
-        let record_tee = match source.video_format {
+                return Err(error);
+            }
+        };
+        let record_tee = match source.recording_video_format {
             Some(_) => source
                 .pipeline
                 .by_name("recording_tee")
                 .ok_or_else(|| "Compressed recording tee is missing".to_string())?,
             None => source.tee.clone(),
         };
-        match attach_recording_branch(&source.pipeline, &record_tee, &branch) {
-            Ok(recording_branch) => branches.push(recording_branch),
-            Err(error) => {
-                for recording in &mut native_recordings {
-                    let _ = recording.recording.finish();
+        if is_qt_mov && !gst::ElementFactory::find("qtmux").is_some() {
+            for recording_branch in branches {
+                remove_recording_branch(recording_branch);
+            }
+            return Err("GStreamer qtmux is unavailable; cannot record MJPEG MOV".into());
+        }
+        let timecode = if is_qt_mov {
+            let fps = source.timecode_fps.ok_or_else(|| {
+                format!(
+                    "MOV source '{}' is missing its frame rate for timecode metadata",
+                    source.key
+                )
+            })?;
+            let base_time = source
+                .pipeline
+                .base_time()
+                .ok_or_else(|| "MOV source has no session base time".to_string())?;
+            Some(TimecodeProbeConfig {
+                fps,
+                clock: reference_clock.clone(),
+                base_time,
+                recording_start_running_ns: session_start_running_ns,
+                configured_offset_ms: source.timeline_offset_ms,
+                timecode_start_frame: 0,
+                range: timecode_range.clone(),
+            })
+        } else {
+            None
+        };
+        let recording_branch = attach_recording_branch(
+            &source.pipeline,
+            &record_tee,
+            &branch,
+            is_qt_mov,
+            &source.key,
+            timecode,
+        );
+        match recording_branch {
+            Ok(recording_branch) => {
+                if is_qt_mov {
+                    let Some(fps) = source.timecode_fps else {
+                        unreachable!("timecode FPS was validated before branch attachment");
+                    };
+                    manifest_timecode_ranges.push((source.key.clone(), fps, timecode_range));
                 }
+                branches.push(recording_branch)
+            }
+            Err(error) => {
                 for recording_branch in branches {
                     remove_recording_branch(recording_branch);
                 }
@@ -374,50 +905,152 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
         branches,
         native_recordings,
         files,
+        source_keys: sources.iter().map(|source| source.key.clone()).collect(),
         started: std::time::Instant::now(),
+        manifest_path: manifest_file,
+        manifest,
+        manifest_timecode_ranges,
     })
 }
 
 pub fn finish(session: &mut Session) -> Result<Vec<PathBuf>, String> {
-    finish_branches(&mut session.branches)?;
+    let branch_failures = finish_branches(&mut session.branches);
     let mut native_failures = Vec::new();
-    for native in &mut session.native_recordings {
-        if let Err(error) = native.recording.finish() {
-            native_failures.push(error);
+    let native_recordings = std::mem::take(&mut session.native_recordings);
+    for mut native in native_recordings {
+        let result = native.recording.finish();
+        session.finalize_native_timecode(&mut native);
+        if let Err(error) = result {
+            session.set_file_status(
+                &native.source_key,
+                "finalization_failed",
+                Some(error.clone()),
+            )?;
+            native_failures.push(format!("{}: {error}", native.source_key));
         }
     }
-    if !native_failures.is_empty() {
-        return Err(native_failures.join("; "));
+    for (source_key, error) in branch_failures {
+        session.set_file_status(&source_key, "finalization_failed", Some(error.clone()))?;
+        native_failures.push(format!("{source_key}: {error}"));
+    }
+    let timecode_keys = session
+        .manifest_timecode_ranges
+        .iter()
+        .map(|(source_key, _, _)| source_key.clone())
+        .collect::<Vec<_>>();
+    for source_key in timecode_keys {
+        session.capture_timecode_range(&source_key);
+    }
+    for (source_key, _fps, range) in &session.manifest_timecode_ranges {
+        let Ok(range) = range.lock() else {
+            continue;
+        };
+        let Some(start_frame) = range.start_frame else {
+            continue;
+        };
+        let Some(end_frame_exclusive) = range.end_frame_exclusive else {
+            continue;
+        };
+        if let Some(file) = session
+            .manifest
+            .files
+            .iter_mut()
+            .find(|file| file.source_key == *source_key)
+        {
+            if file.timecode_start.is_none() {
+                file.timecode_start = Some(format_smpte(start_frame, gst::Fraction::new(30, 1)));
+            }
+            if file.timecode_end.is_none() {
+                file.timecode_end = Some(format_smpte(
+                    end_frame_exclusive.saturating_sub(1),
+                    gst::Fraction::new(30, 1),
+                ));
+            }
+            file.timecode_rate = Some("30/1".into());
+            if file.timecode_basis.is_none() {
+                file.timecode_basis = Some("shared_session_clock_mapped_source_pts".into());
+            }
+            file.drift_ppm = range.drift_ppm;
+            file.max_sync_residual_ns = range.max_sync_residual_ns;
+            file.drift_sample_count = range.drift_sample_count;
+        }
     }
     for file in &session.files {
-        if !file.exists() || file.metadata().map(|metadata| metadata.len()).unwrap_or(0) == 0 {
+        let entry = session
+            .manifest
+            .files
+            .iter()
+            .find(|entry| entry.original == *file || entry.timecoded.as_ref() == Some(file))
+            .expect("each output file has a manifest entry");
+        let file_failed = matches!(
+            entry.status.as_str(),
+            "source_failed" | "finalization_failed"
+        );
+        if !file_failed
+            && (!file.exists() || file.metadata().map(|metadata| metadata.len()).unwrap_or(0) == 0)
+        {
             return Err(format!("Output did not finalize: {}", file.display()));
         }
     }
+    let partial = !native_failures.is_empty()
+        || session
+            .manifest
+            .files
+            .iter()
+            .any(|file| file.status != "recording" && file.status != "clean");
+    session.manifest.status = if partial { "partial" } else { "clean" }.into();
+    for file in &mut session.manifest.files {
+        if file.status == "recording" {
+            file.status = "clean".into();
+        }
+    }
+    write_manifest(&session.manifest_path, &session.manifest)?;
     log::info!(
         "Recording session finalized in {:.2}s: {:?}",
         session.started.elapsed().as_secs_f64(),
         session.files
     );
-    Ok(session.files.clone())
+    if partial {
+        log::warn!(
+            "Recording session finalized with per-source failures: {}",
+            native_failures.join("; ")
+        );
+    }
+    Ok(session
+        .files
+        .iter()
+        .filter(|file| file.exists() && file.metadata().is_ok_and(|metadata| metadata.len() > 0))
+        .cloned()
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{attach_recording_branch, finish_branches, recording_branch_description};
+    use super::{
+        attach_recording_branch, finish_branch, finish_branches, recording_branch_description,
+    };
     use crate::sources::gstreamer::RecordingVideoFormat;
     use gstreamer as gst;
     use gstreamer::prelude::*;
+    use std::time::Duration;
 
     #[test]
-    fn production_video_branches_copy_compressed_codecs() {
-        for codec in [RecordingVideoFormat::H264, RecordingVideoFormat::Jpeg] {
-            let description =
-                recording_branch_description(false, Some(codec), "/tmp/out.mkv").unwrap();
-            assert!(description.contains("matroskamux"));
-            assert!(!description.contains("vp8enc"));
-            assert!(!description.contains("videoconvert"));
-        }
+    fn compressed_video_selects_passthrough_mux_by_codec() {
+        let h264 =
+            recording_branch_description(false, Some(RecordingVideoFormat::H264), "/tmp/out.mkv")
+                .unwrap();
+        let jpeg =
+            recording_branch_description(false, Some(RecordingVideoFormat::Jpeg), "/tmp/out.mov")
+                .unwrap();
+        assert!(h264.contains("h264parse"));
+        assert!(h264.contains("config-interval=-1"));
+        assert!(h264.contains("single-segment=true"));
+        assert!(h264.contains("qtmux name=record_mux"));
+        assert!(!h264.contains("matroskamux"));
+        assert!(!h264.contains("x264enc"));
+        assert!(jpeg.contains("qtmux name=record_mux"));
+        assert!(!h264.contains("vp8enc"));
+        assert!(!jpeg.contains("videoconvert"));
     }
 
     #[test]
@@ -448,9 +1081,12 @@ mod tests {
             &pipeline,
             &tee,
             "queue ! fakesink name=record_sink sync=false",
+            false,
+            "test-source",
+            None,
         )
         .expect("recording branch should attach");
-        finish_branches(&mut vec![branch]).expect("recording branch should finalize");
+        assert!(finish_branches(&mut vec![branch]).is_empty());
 
         let (state_result, state, _) = pipeline.state(gst::ClockTime::from_seconds(2));
         state_result.expect("capture pipeline state query should succeed");
@@ -462,5 +1098,129 @@ mod tests {
         pipeline
             .set_state(gst::State::Null)
             .expect("test capture pipeline should stop");
+    }
+
+    #[test]
+    fn finalizing_one_source_branch_leaves_other_source_pipeline_running() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        gst::init().expect("GStreamer should initialize");
+        let make_pipeline = || {
+            gst::parse::launch(
+                "videotestsrc is-live=true ! tee name=capture_tee capture_tee. ! queue ! fakesink sync=false",
+            )
+            .expect("test source pipeline should parse")
+            .downcast::<gst::Pipeline>()
+            .expect("test source should create a pipeline")
+        };
+        let first_pipeline = make_pipeline();
+        let second_pipeline = make_pipeline();
+        let first_tee = first_pipeline.by_name("capture_tee").unwrap();
+        let second_tee = second_pipeline.by_name("capture_tee").unwrap();
+        first_pipeline.set_state(gst::State::Playing).unwrap();
+        second_pipeline.set_state(gst::State::Playing).unwrap();
+        // Recording branches are attached to already-running capture pipelines in
+        // production; attaching during the async PLAYING transition is racy.
+        for pipeline in [&first_pipeline, &second_pipeline] {
+            let (result, state, _) = pipeline.state(gst::ClockTime::from_seconds(5));
+            result.expect("test source pipeline should reach its target state");
+            assert_eq!(state, gst::State::Playing);
+        }
+        let first_branch = attach_recording_branch(
+            &first_pipeline,
+            &first_tee,
+            "queue ! fakesink name=record_sink sync=false",
+            false,
+            "source-a",
+            None,
+        )
+        .unwrap();
+        let second_branch = attach_recording_branch(
+            &second_pipeline,
+            &second_tee,
+            "queue ! fakesink name=record_sink sync=false",
+            false,
+            "source-b",
+            None,
+        )
+        .unwrap();
+        let observed = Arc::new(AtomicUsize::new(0));
+        let counter = observed.clone();
+        second_branch
+            .tee_pad
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            });
+        std::thread::sleep(Duration::from_millis(100));
+        finish_branch(first_branch, Duration::from_secs(2))
+            .expect("first source file should finalize independently");
+        let before = observed.load(Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut after = before;
+        while after <= before && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            after = observed.load(Ordering::Relaxed);
+        }
+        assert!(
+            after > before,
+            "the surviving source should keep producing buffers"
+        );
+        assert_eq!(
+            second_pipeline.state(gst::ClockTime::ZERO).1,
+            gst::State::Playing,
+            "finishing one source must not stop another source pipeline"
+        );
+        finish_branch(second_branch, Duration::from_secs(2))
+            .expect("remaining source file should finalize normally");
+        first_pipeline.set_state(gst::State::Null).unwrap();
+        second_pipeline.set_state(gst::State::Null).unwrap();
+    }
+
+    #[test]
+    fn robust_mjpeg_mov_branch_finalizes_without_recovery_sidecar() {
+        gst::init().expect("GStreamer should initialize");
+        if gst::ElementFactory::find("qtmux").is_none() {
+            return;
+        }
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let directory = std::env::temp_dir().join(format!("video-recorder-{unique}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        let output = directory.join("test.mov");
+        let pipeline = gst::parse::launch(
+            "videotestsrc is-live=true ! video/x-raw,width=64,height=64,framerate=10/1 ! jpegenc ! tee name=capture_tee capture_tee. ! queue ! fakesink sync=false",
+        )
+        .expect("test MJPEG capture pipeline should parse")
+        .downcast::<gst::Pipeline>()
+        .expect("test description should create a pipeline");
+        let tee = pipeline.by_name("capture_tee").expect("tee should exist");
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let description = recording_branch_description(
+            false,
+            Some(RecordingVideoFormat::Jpeg),
+            &output.to_string_lossy(),
+        )
+        .unwrap();
+        let branch =
+            attach_recording_branch(&pipeline, &tee, &description, true, "test-source", None)
+                .unwrap_or_else(|error| {
+                    panic!("robust qtmux branch should attach ({description}): {error}")
+                });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(finish_branches(&mut vec![branch]).is_empty());
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert!(output.metadata().unwrap().len() > 0);
+        assert!(!directory.join("test.mov.recovery").exists());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

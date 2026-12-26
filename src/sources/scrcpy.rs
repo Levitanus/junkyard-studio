@@ -19,6 +19,7 @@ pub struct Config {
 
 pub struct Running {
     serial: String,
+    pub codec: &'static str,
     pub child: Child,
     pub feeder: JoinHandle<()>,
     pub logger: JoinHandle<()>,
@@ -28,9 +29,19 @@ pub struct Running {
 
 pub struct NativeRecording {
     child: Option<Child>,
-    logger: Option<JoinHandle<()>>,
+    loggers: Vec<JoinHandle<()>>,
     path: std::path::PathBuf,
+    codec: &'static str,
     failure: Arc<Mutex<Option<String>>>,
+    process_started: std::time::Instant,
+    capture_started: Arc<Mutex<Option<std::time::Instant>>>,
+}
+
+/// scrcpy's server logs this right after it has created the virtual display that
+/// feeds the phone encoder, i.e. at the moment the recording's first frame
+/// (PTS 0 in the native MKV) is produced. `--verbosity=debug` is required.
+fn is_capture_start_marker(line: &str) -> bool {
+    line.contains("[server]") && line.contains("Display: using")
 }
 
 pub fn discover_sources() -> Vec<SourceKind> {
@@ -210,6 +221,7 @@ pub fn launch(config: &Config) -> Result<Running, String> {
     std::mem::forget(read_file);
     Ok(Running {
         serial: config.serial.clone(),
+        codec,
         child,
         feeder,
         logger,
@@ -228,7 +240,9 @@ pub fn start_native_recording(
         "--no-control".into(),
         "--no-window".into(),
         "--no-audio".into(),
-        "--verbosity=info".into(),
+        // Debug verbosity is required for the server's capture-start marker,
+        // which anchors native PTS 0 on the session timeline.
+        "--verbosity=debug".into(),
         format!("--record={}", path.display()),
         "--record-format=mkv".into(),
     ]);
@@ -238,56 +252,95 @@ pub fn start_native_recording(
         path.display()
     );
     log::debug!("Native scrcpy recording arguments: {args:?}");
+    let process_started = std::time::Instant::now();
     let mut child = Command::new("scrcpy")
         .args(args)
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("Could not start native scrcpy recording: {error}"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "Native scrcpy recording produced no logs".to_string())?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
     let failure = Arc::new(Mutex::new(None));
-    let logger_failure = failure.clone();
-    let serial = config.serial.clone();
-    let logger = thread::Builder::new()
-        .name("scrcpy-record-log".into())
-        .spawn(move || {
-            let mut stderr = io::BufReader::new(stderr);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match stderr.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let line = line.trim_end();
-                        log::info!("scrcpy-record[{serial}]: {line}");
-                        if let Some(error) = startup_failure(line) {
-                            record_failure(
-                                &logger_failure,
-                                format!("Native scrcpy recording failed for '{serial}': {error}"),
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        log::warn!("Could not read native scrcpy logs for '{serial}': {error}");
-                        break;
-                    }
-                }
+    let capture_started = Arc::new(Mutex::new(None));
+    let mut loggers = Vec::new();
+    let streams: [(&str, Option<Box<dyn io::Read + Send>>); 2] = [
+        (
+            "scrcpy-record-out",
+            stdout.map(|out| Box::new(out) as Box<dyn io::Read + Send>),
+        ),
+        (
+            "scrcpy-record-err",
+            stderr.map(|err| Box::new(err) as Box<dyn io::Read + Send>),
+        ),
+    ];
+    for (name, stream) in streams {
+        let Some(stream) = stream else {
+            continue;
+        };
+        let logger_failure = failure.clone();
+        let marker = capture_started.clone();
+        let serial = config.serial.clone();
+        let spawned = thread::Builder::new()
+            .name(name.into())
+            .spawn(move || drain_native_log(stream, &serial, &logger_failure, &marker));
+        match spawned {
+            Ok(handle) => loggers.push(handle),
+            Err(error) => {
+                let _ = unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+                let _ = child.wait();
+                return Err(format!("Could not start native scrcpy log thread: {error}"));
             }
-        })
-        .map_err(|error| {
-            let _ = unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
-            let _ = child.wait();
-            error.to_string()
-        })?;
+        }
+    }
     Ok(NativeRecording {
         child: Some(child),
-        logger: Some(logger),
+        loggers,
         path,
+        codec,
         failure,
+        process_started,
+        capture_started,
     })
+}
+
+fn drain_native_log(
+    stream: Box<dyn io::Read + Send>,
+    serial: &str,
+    failure: &Mutex<Option<String>>,
+    capture_started: &Mutex<Option<std::time::Instant>>,
+) {
+    let mut reader = io::BufReader::new(stream);
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        match reader.read_until(b'\n', &mut bytes) {
+            Ok(0) => break,
+            Ok(_) => {
+                let seen = std::time::Instant::now();
+                let line = String::from_utf8_lossy(&bytes);
+                let line = line.trim_end();
+                if is_capture_start_marker(line)
+                    && let Ok(mut started) = capture_started.lock()
+                    && started.is_none()
+                {
+                    *started = Some(seen);
+                    log::info!("scrcpy-record[{serial}]: capture started ({line})");
+                }
+                log::debug!("scrcpy-record[{serial}]: {line}");
+                if let Some(error) = startup_failure(line) {
+                    record_failure(
+                        failure,
+                        format!("Native scrcpy recording failed for '{serial}': {error}"),
+                    );
+                }
+            }
+            Err(error) => {
+                log::warn!("Could not read native scrcpy logs for '{serial}': {error}");
+                break;
+            }
+        }
+    }
 }
 
 fn common_args(config: &Config) -> Result<(Vec<String>, &'static str), String> {
@@ -300,6 +353,29 @@ fn common_args(config: &Config) -> Result<(Vec<String>, &'static str), String> {
 }
 
 impl NativeRecording {
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub fn codec(&self) -> &'static str {
+        self.codec
+    }
+
+    /// Host instant at which the native file's first frame (PTS 0) was captured.
+    /// Falls back to process launch when the server marker was not observed;
+    /// the caller must label that case as an estimate.
+    pub fn capture_start(&self) -> (std::time::Instant, bool) {
+        match self
+            .capture_started
+            .lock()
+            .ok()
+            .and_then(|started| *started)
+        {
+            Some(started) => (started, true),
+            None => (self.process_started, false),
+        }
+    }
+
     pub fn check(&mut self) -> Result<(), String> {
         if let Some(error) = self
             .failure
@@ -341,10 +417,10 @@ impl NativeRecording {
                 status = child.wait().ok();
             }
         }
-        if let Some(logger) = self.logger.take()
-            && logger.join().is_err()
-        {
-            log::error!("Native scrcpy recording log thread panicked");
+        for logger in self.loggers.drain(..) {
+            if logger.join().is_err() {
+                log::error!("Native scrcpy recording log thread panicked");
+            }
         }
         if let Some(error) = self
             .failure
@@ -501,6 +577,23 @@ mod tests {
         assert!(description.contains("identity name=scrcpy_input_rate"));
         assert!(!description.contains("imagefreeze"));
         assert!(!description.contains("leaky=downstream") || description.contains("capture_tee."));
+    }
+
+    #[test]
+    fn native_capture_start_marker_matches_server_display_creation_only() {
+        assert!(super::is_capture_start_marker(
+            "[server] DEBUG: Display: using SurfaceControl API"
+        ));
+        assert!(super::is_capture_start_marker(
+            "[server] DEBUG: Display: using DisplayManager API"
+        ));
+        // Client-side "recording started" is logged before the encoder exists.
+        assert!(!super::is_capture_start_marker(
+            "INFO: Recording started to matroska file: /tmp/x.mkv"
+        ));
+        assert!(!super::is_capture_start_marker(
+            "[server] DEBUG: Using video encoder: 'OMX.hisi.video.encoder.avc'"
+        ));
     }
 
     #[test]

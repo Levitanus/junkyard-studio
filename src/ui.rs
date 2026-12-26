@@ -842,14 +842,14 @@ pub fn build_ui(app: &Application) {
         let recording = recording.clone();
         let grid_recording = grid_recording.clone();
         let recording_overview = overview.clone();
+        let record_button = record_button.clone();
         glib::timeout_add_local(Duration::from_millis(33), move || {
             let mut statuses = Vec::new();
             let mut failed_sources = Vec::new();
-            if let Some(session) = recording.borrow_mut().as_mut()
-                && let Err(error) = session.check_health()
-            {
-                log::error!("Production recording failed: {error}");
-                recording_overview.set_text(&format!("Recording error · {error}"));
+            if let Some(session) = recording.borrow_mut().as_mut() {
+                for (key, error) in session.check_health() {
+                    failed_sources.push((key, format!("Error · {error}")));
+                }
             }
             for tile in tiles.borrow_mut().iter_mut() {
                 if tile.enabled
@@ -919,17 +919,68 @@ pub fn build_ui(app: &Application) {
                 }
                 if tile.enabled && tile.status.text().starts_with("Error · ") {
                     failed_sources.push((tile.key.clone(), tile.status.text().to_string()));
-                    stop_tile_capture(tile);
                 }
                 statuses.push(tile.status.text().to_string());
             }
             if !failed_sources.is_empty() {
-                if recording.borrow().is_some()
-                    && let Some(mut session) = recording.borrow_mut().take()
-                {
-                    if let Err(error) = recording_actions::finish(&mut session) {
-                        log::error!("Recording finalization after source failure failed: {error}");
+                failed_sources.sort_by(|left, right| left.0.cmp(&right.0));
+                failed_sources.dedup_by(|left, right| {
+                    if left.0 == right.0 {
+                        if left.1 != right.1 {
+                            left.1 = format!("{}; {}", left.1, right.1);
+                        }
+                        true
+                    } else {
+                        false
                     }
+                });
+                let mut finalized_sources = Vec::new();
+                if let Some(session) = recording.borrow_mut().as_mut() {
+                    for (key, error) in &failed_sources {
+                        let failure = error.strip_prefix("Error · ").unwrap_or(error).to_string();
+                        match session.finish_source(key, Some(failure)) {
+                            Ok(()) => finalized_sources.push(key.clone()),
+                            Err(finalize_error) => log::error!(
+                                "Could not finalize recording for failed source '{key}': {finalize_error}"
+                            ),
+                        }
+                    }
+                }
+                for (key, error) in &failed_sources {
+                    if let Some(tile) = tiles.borrow_mut().iter_mut().find(|tile| tile.key == *key)
+                    {
+                        set_update(
+                            &tile.latest,
+                            SourceUpdate {
+                                frame: None,
+                                pts_ns: None,
+                                running_time_ns: None,
+                                level: None,
+                                status: error.clone(),
+                            },
+                        );
+                        stop_tile_capture(tile);
+                    }
+                }
+                let no_active_sources = recording
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|session| !session.has_active_sources());
+                if no_active_sources {
+                    if let Some(mut session) = recording.borrow_mut().take()
+                        && let Err(error) = recording_actions::finish(&mut session)
+                    {
+                        log::error!("Could not finalize completed recording session: {error}");
+                    }
+                    record_button.set_label("Start production recording");
+                    source_enabled.set_sensitive(true);
+                    control_panel.set_sensitive(source_enabled.is_active());
+                    recording_overview.set_text("All sources stopped; recording files finalized.");
+                } else if !finalized_sources.is_empty() {
+                    recording_overview.set_text(&format!(
+                        "Finalized {} failed source file(s); remaining sources continue recording.",
+                        finalized_sources.len()
+                    ));
                 }
                 if grid_recording.borrow().is_some() {
                     log::error!(
@@ -1034,7 +1085,21 @@ pub fn build_ui(app: &Application) {
                             .clone()
                             .unwrap_or_else(|| runtime.tee.clone()),
                         is_audio: tile.meter.is_some(),
-                        video_format: runtime.recording_video_format,
+                        timeline_offset_ms: tile.effective_offset_ms,
+                        timecode_fps: tile
+                            .active_mode
+                            .as_ref()
+                            .and_then(|mode| {
+                                i32::try_from(mode.fps)
+                                    .ok()
+                                    .map(|fps| gst::Fraction::new(fps, 1))
+                            })
+                            .or_else(|| {
+                                runtime
+                                    .recording_video_format
+                                    .map(|_| gst::Fraction::new(30, 1))
+                            }),
+                        recording_video_format: runtime.recording_video_format,
                         native_scrcpy: runtime.scrcpy_config.clone(),
                     })
                 })

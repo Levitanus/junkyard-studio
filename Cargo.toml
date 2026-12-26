@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 env_logger = "0.11.13"
 gstreamer = "0.24"
+gstreamer-video = "0.24"
 gstreamer-app = "0.24"
 gtk4 = "0.11.5"
 libc = "0.2.192"

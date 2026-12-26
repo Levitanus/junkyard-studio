@@ -1411,26 +1411,110 @@ pub fn build_ui(app: &Application) {
         grid_record_button.connect_clicked(move |_| {
             log::info!("Grid recording button clicked");
             if grid_recording.borrow().is_some() {
-                let result = grid_recording
-                    .borrow_mut()
-                    .as_mut()
-                    .map(crate::actions::grid_recording::finish);
-                match result {
-                    Some(Ok(file)) => {
+                let encoding_result = {
+                    let mut active = grid_recording.borrow_mut();
+                    active
+                        .as_mut()
+                        .map(crate::actions::grid_recording::prepare_finish)
+                };
+                let encoding = match encoding_result {
+                    Some(Ok(encoding)) => {
                         grid_recording.borrow_mut().take();
-                        overview.set_text(&format!("Grid timing test saved: {}", file.display()));
-                        grid_record_button_action.set_label("Start grid test");
-                        record_button.set_sensitive(true);
-                        source_enabled.set_sensitive(true);
-                        control_panel.set_sensitive(source_enabled.is_active());
+                        encoding
                     }
                     Some(Err(error)) => {
                         log::error!("Grid test finalization failed: {error}");
                         overview.set_text(&format!("Grid stop failed; see error: {error}"));
                         file_menu::show_error(&window, &error);
+                        return;
                     }
-                    None => {}
-                }
+                    None => return,
+                };
+                let duration_ms = encoding.duration_ms();
+                let output = encoding.output().display().to_string();
+                let progress_box = GtkBox::new(Orientation::Vertical, 8);
+                progress_box.set_margin_top(16);
+                progress_box.set_margin_bottom(16);
+                progress_box.set_margin_start(16);
+                progress_box.set_margin_end(16);
+                let progress_label = Label::new(Some(&format!("Encoding grid video…\n{output}")));
+                progress_label.set_wrap(true);
+                progress_box.append(&progress_label);
+                let progress_bar = ProgressBar::new();
+                progress_bar.set_show_text(true);
+                progress_bar.set_text(Some("Starting FFmpeg…"));
+                progress_box.append(&progress_bar);
+                let dialog = gtk4::Window::builder()
+                    .title("Encoding grid test")
+                    .transient_for(&window)
+                    .modal(true)
+                    .resizable(false)
+                    .child(&progress_box)
+                    .build();
+                dialog.connect_close_request(|dialog| {
+                    dialog.hide();
+                    glib::Propagation::Stop
+                });
+                dialog.present();
+                grid_record_button_action.set_label("Encoding grid test…");
+                grid_record_button_action.set_sensitive(false);
+                let latest_progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let worker_progress = latest_progress.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let result = crate::actions::grid_recording::encode(encoding, |milliseconds| {
+                        worker_progress.store(milliseconds, Ordering::Release);
+                    });
+                    let _ = tx.send(result);
+                });
+                let poll_dialog = dialog.clone();
+                let poll_bar = progress_bar.clone();
+                let poll_label = progress_label.clone();
+                let poll_button = grid_record_button_action.clone();
+                let poll_record_button = record_button.clone();
+                let poll_source_enabled = source_enabled.clone();
+                let poll_control_panel = control_panel.clone();
+                let poll_overview = overview.clone();
+                let poll_window = window.clone();
+                let poll_source_enabled_state = source_enabled.clone();
+                glib::timeout_add_local(Duration::from_millis(100), move || {
+                    if let Ok(result) = rx.try_recv() {
+                        poll_dialog.close();
+                        poll_button.set_label("Start grid test");
+                        poll_button.set_sensitive(true);
+                        poll_record_button.set_sensitive(true);
+                        poll_source_enabled.set_sensitive(true);
+                        poll_control_panel.set_sensitive(poll_source_enabled_state.is_active());
+                        match result {
+                            Ok(file) => poll_overview
+                                .set_text(&format!("Grid timing test saved: {}", file.display())),
+                            Err(error) => {
+                                log::error!("Grid test encoding failed: {error}");
+                                poll_overview
+                                    .set_text(&format!("Grid test encoding failed: {error}"));
+                                file_menu::show_error(&poll_window, &error);
+                            }
+                        }
+                        return glib::ControlFlow::Break;
+                    }
+                    let milliseconds = latest_progress.load(Ordering::Acquire);
+                    poll_label.set_text(&format!("Encoding grid video…\\n{output}"));
+                    if let Some(duration_ms) = duration_ms.filter(|duration| *duration > 0) {
+                        poll_bar.set_fraction((milliseconds as f64 / duration_ms as f64).min(1.0));
+                        poll_bar.set_text(Some(&format!(
+                            "{:.1}s / {:.1}s",
+                            milliseconds as f64 / 1000.0,
+                            duration_ms as f64 / 1000.0
+                        )));
+                    } else {
+                        poll_bar.pulse();
+                        poll_bar.set_text(Some(&format!(
+                            "{:.1}s encoded",
+                            milliseconds as f64 / 1000.0
+                        )));
+                    }
+                    glib::ControlFlow::Continue
+                });
                 return;
             }
             if recording.borrow().is_some() {

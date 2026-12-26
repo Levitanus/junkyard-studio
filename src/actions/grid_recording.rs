@@ -1,7 +1,8 @@
 use std::{
     fs,
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::Instant,
 };
 
@@ -31,13 +32,35 @@ pub struct Session {
     started: Instant,
 }
 
+pub struct Encoding {
+    manifest: RecordingManifest,
+    recording_directory: PathBuf,
+    output: PathBuf,
+    started: Instant,
+    duration_ms: Option<u64>,
+}
+
+impl Encoding {
+    pub fn output(&self) -> &Path {
+        &self.output
+    }
+
+    pub fn duration_ms(&self) -> Option<u64> {
+        self.duration_ms
+    }
+}
+
 impl Session {
     pub fn file(&self) -> &Path {
         &self.output
     }
 }
 
-fn run_ffmpeg(manifest: &RecordingManifest, output: &Path) -> Result<(), String> {
+fn run_ffmpeg(
+    manifest: &RecordingManifest,
+    output: &Path,
+    mut report_progress: impl FnMut(u64),
+) -> Result<(), String> {
     let videos = manifest
         .files
         .iter()
@@ -155,18 +178,40 @@ fn run_ffmpeg(manifest: &RecordingManifest, output: &Path) -> Result<(), String>
         "aac".into(),
         "-movflags".into(),
         "+faststart".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-nostats".into(),
         output.to_string_lossy().into_owned(),
     ]);
     log::debug!("Grid montage FFmpeg arguments: {args:?}");
-    let result = Command::new("ffmpeg")
+    let mut child = Command::new("ffmpeg")
         .args(&args)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|error| format!("Could not launch ffmpeg: {error}"))?;
-    if !result.status.success() {
-        let stderr = String::from_utf8_lossy(&result.stderr);
+    let stderr_pipe = child.stderr.take().expect("piped ffmpeg stderr");
+    let stderr_reader = std::thread::spawn(move || {
+        let mut captured = String::new();
+        let _ = BufReader::new(stderr_pipe).read_to_string(&mut captured);
+        captured
+    });
+    let stdout = child.stdout.take().expect("piped ffmpeg stdout");
+    for line in BufReader::new(stdout).lines() {
+        let line = line.map_err(|error| format!("Could not read ffmpeg progress: {error}"))?;
+        if let Some(value) = line.strip_prefix("out_time_ms=")
+            && let Ok(microseconds) = value.parse::<u64>()
+        {
+            report_progress(microseconds / 1000);
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|error| format!("Could not wait for ffmpeg: {error}"))?;
+    let stderr = stderr_reader.join().unwrap_or_default();
+    if !status.success() {
         return Err(format!(
-            "ffmpeg grid composition failed ({}): {}",
-            result.status,
+            "ffmpeg grid composition failed ({status}): {}",
             stderr
                 .lines()
                 .rev()
@@ -284,7 +329,7 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
     })
 }
 
-pub fn finish(session: &mut Session) -> Result<PathBuf, String> {
+pub fn prepare_finish(session: &mut Session) -> Result<Encoding, String> {
     if let Some(recording) = session.recording.as_mut() {
         recording::finish(recording)?;
         session.manifest = Some(recording.manifest().clone());
@@ -292,21 +337,45 @@ pub fn finish(session: &mut Session) -> Result<PathBuf, String> {
     }
     let manifest = session
         .manifest
-        .as_ref()
+        .take()
         .ok_or_else(|| "Grid test recording is already finalized".to_string())?;
-    run_ffmpeg(manifest, &session.output)?;
-    fs::remove_dir_all(&session.recording_directory).map_err(|error| {
+    let duration_ms = manifest
+        .files
+        .iter()
+        .filter_map(|file| {
+            let start = file.timecode_start.as_deref().and_then(parse_timecode_ms)?;
+            let end = file.timecode_end.as_deref().and_then(parse_timecode_ms)?;
+            Some(end.saturating_sub(start) as u64)
+        })
+        .max();
+    Ok(Encoding {
+        manifest,
+        recording_directory: session.recording_directory.clone(),
+        output: session.output.clone(),
+        started: session.started,
+        duration_ms,
+    })
+}
+
+pub fn encode(encoding: Encoding, report_progress: impl FnMut(u64)) -> Result<PathBuf, String> {
+    run_ffmpeg(&encoding.manifest, &encoding.output, report_progress)?;
+    fs::remove_dir_all(&encoding.recording_directory).map_err(|error| {
         format!(
             "Grid montage was created at '{}', but temporary sources could not be removed: {error}",
-            session.output.display()
+            encoding.output.display()
         )
     })?;
     log::info!(
         "Grid montage saved in {:.2}s: {}",
-        session.started.elapsed().as_secs_f64(),
-        session.output.display()
+        encoding.started.elapsed().as_secs_f64(),
+        encoding.output.display()
     );
-    Ok(session.output.clone())
+    Ok(encoding.output)
+}
+
+pub fn finish(session: &mut Session) -> Result<PathBuf, String> {
+    let encoding = prepare_finish(session)?;
+    encode(encoding, |_| {})
 }
 
 #[cfg(test)]
@@ -398,7 +467,7 @@ mod tests {
         };
         assert_eq!(super::input_seek_ms(&manifest.files[2], 500), 500);
         let output = directory.join("grid.mp4");
-        run_ffmpeg(&manifest, &output).unwrap();
+        run_ffmpeg(&manifest, &output, |_| {}).unwrap();
         assert!(output.metadata().unwrap().len() > 0);
         let tile_luma = |seconds: &str, x: &str| {
             let frame = std::process::Command::new("ffmpeg")

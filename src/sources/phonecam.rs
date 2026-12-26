@@ -549,15 +549,10 @@ fn ensure_installed(serial: &str) -> Result<(), String> {
         ));
     }
 
-    let apk = std::env::var_os("ANDROID_APP_APK")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("android/app/build/outputs/apk/debug/app-debug.apk")
-        });
+    let apk = companion_apk_path();
     if !apk.is_file() {
         return Err(format!(
-            "The local Android camera app is not installed on '{serial}' and its APK was not found at '{}'. Build it with '(cd android && ./gradlew :app:assembleDebug)' or set ANDROID_APP_APK.",
+            "The local Android camera app is not installed on '{serial}' and its APK was not found at '{}'. Put video-recorder-companion.apk beside the video-recorder executable or set ANDROID_APP_APK.",
             apk.display()
         ));
     }
@@ -575,6 +570,17 @@ fn ensure_installed(serial: &str) -> Result<(), String> {
     }
     log::info!("Installed local Android camera app on '{serial}'");
     Ok(())
+}
+
+fn companion_apk_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("ANDROID_APP_APK") {
+        return PathBuf::from(path);
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|executable| executable.parent().map(PathBuf::from))
+        .unwrap_or_default()
+        .join("video-recorder-companion.apk")
 }
 
 fn launch_app(serial: &str) -> Result<(), String> {

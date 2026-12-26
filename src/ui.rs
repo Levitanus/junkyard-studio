@@ -693,6 +693,7 @@ pub fn build_ui(app: &Application) {
                             )
                         })?;
                     let mut source = source;
+                    request_source.configure_source(&mut source);
                     apply_saved_controls(&source, &request_source);
                     refresh_source_controls(&mut source);
                     let mode = selected_camera_mode(&source, &request_source);
@@ -1660,6 +1661,7 @@ pub fn build_ui(app: &Application) {
                                 ));
                                 continue;
                             };
+                            saved.configure_source(&mut source);
                             let mode = selected_camera_mode(&source, &saved);
                             if saved.enabled {
                                 apply_saved_controls(&source, &saved);
@@ -2183,6 +2185,7 @@ fn build_active_source_controls(
                     None,
                     None,
                     None,
+                    |_| {},
                 );
                 saved_controls_panel.set_sensitive(false);
                 panel.append(&saved_controls_panel);
@@ -2299,6 +2302,20 @@ fn build_active_source_controls(
         Some(&phonecam_controls),
         Some(&phonecam_settings),
         Some(save_v4l2_control),
+        {
+            let tiles = tiles.clone();
+            let recording = recording.clone();
+            move |channels| {
+                if recording.borrow().is_some() {
+                    return;
+                }
+                if let Some(tile) = tiles.borrow_mut().get_mut(index) {
+                    if let Err(error) = restart_tile_for_jack_channels(tile, channels) {
+                        log::error!("Could not change JACK channel count: {error}");
+                    }
+                }
+            }
+        },
     );
     append_source_offset_control(panel, &tiles, index);
 }
@@ -2451,6 +2468,42 @@ fn restart_tile_for_mode(
         mode.label()
     );
     Ok(())
+}
+
+fn restart_tile_for_jack_channels(tile: &mut SourceTile, channels: u32) -> Result<(), String> {
+    let Some(SourceKind::JackAudio {
+        input,
+        channels: current_channels,
+    }) = tile.kind.as_mut()
+    else {
+        return Err(format!("Source '{}' is not a JACK input", tile.label));
+    };
+    if *current_channels == channels {
+        return Ok(());
+    }
+    *current_channels = if channels == 1 { 1 } else { 2 };
+    tile.saved.extra.insert(
+        "jack_channels".into(),
+        serde_json::Value::from(*current_channels),
+    );
+    let source = SourceKind::JackAudio {
+        input: *input,
+        channels: *current_channels,
+    };
+    tile.stop.store(true, Ordering::Relaxed);
+    if let Some(worker) = tile.worker.take()
+        && worker.join().is_err()
+    {
+        log::error!(
+            "JACK preview worker for '{}' panicked during restart",
+            tile.label
+        );
+    }
+    if let Some(runtime) = tile.runtime.take() {
+        runtime.stop(&tile.label);
+    }
+    let capture = sources::gstreamer::start_capture(&source, &tile.clock, tile.shared_base_time)?;
+    attach_capture_to_tile(tile, capture, "JACK channel count updated")
 }
 
 fn attach_capture_to_tile(

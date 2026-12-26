@@ -23,6 +23,7 @@ pub fn build_source_controls_with_sender(
     phonecam_controls: Option<&phonecam::CameraControls>,
     phonecam_settings: Option<&std::collections::BTreeMap<String, String>>,
     save_v4l2_control: Option<Rc<dyn Fn(&str, i64)>>,
+    on_jack_channels_changed: impl Fn(u32) + 'static,
 ) {
     while let Some(child) = panel.first_child() {
         panel.remove(&child);
@@ -498,9 +499,29 @@ pub fn build_source_controls_with_sender(
             "scrcpy display mirroring; this source does not expose phone camera controls.",
         ))),
         SourceKind::Screen => panel.append(&Label::new(Some("X11 desktop capture (no PipeWire)."))),
-        SourceKind::JackAudio => panel.append(&Label::new(Some(
-            "JACK input meter; route producer outputs into VideoRecorder's JACK input ports.",
-        ))),
+        SourceKind::JackAudio { input, channels } => {
+            let title = Label::new(Some(&format!("JACK audio input {input}")));
+            title.add_css_class("heading");
+            title.set_halign(gtk4::Align::Start);
+            panel.append(&title);
+            panel.append(&Label::new(Some(
+                "Connect microphone or instrument outputs to this source's JACK input ports.",
+            )));
+            let model = StringList::new(&["Mono", "Stereo"]);
+            let selector = DropDown::new(Some(model), None::<gtk4::Expression>);
+            selector.set_selected(u32::from(*channels != 1));
+            selector.set_tooltip_text(Some(
+                "Choose the number of JACK input channels; changes restart this source.",
+            ));
+            let row = GtkBox::new(Orientation::Horizontal, 8);
+            row.append(&Label::new(Some("Channels")));
+            row.append(&selector);
+            panel.append(&row);
+            selector.connect_selected_notify(move |selector| {
+                let channels = if selector.selected() == 0 { 1 } else { 2 };
+                on_jack_channels_changed(channels);
+            });
+        }
     }
     panel.set_visible(true);
 }

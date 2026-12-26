@@ -44,7 +44,12 @@ impl SavedSource {
             controls,
             phone_controls: BTreeMap::new(),
             offset_ms: 0,
-            extra: BTreeMap::new(),
+            extra: match source {
+                SourceKind::JackAudio { channels, .. } => {
+                    BTreeMap::from([("jack_channels".into(), serde_json::Value::from(*channels))])
+                }
+                _ => BTreeMap::new(),
+            },
         })
     }
 
@@ -54,8 +59,23 @@ impl SavedSource {
 
     pub fn matches(&self, source: &SourceKind) -> bool {
         source.session_identity().is_some_and(|(source_type, id)| {
-            self.source_type == source_type && self.identifier == id
+            self.source_type == source_type
+                && (self.identifier == id
+                    || (self.source_type == "jack_audio"
+                        && self.identifier == "default"
+                        && id == "input_1"))
         })
+    }
+
+    pub fn configure_source(&self, source: &mut SourceKind) {
+        if let SourceKind::JackAudio { channels, .. } = source {
+            *channels = self
+                .extra
+                .get("jack_channels")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|channels| matches!(channels, 1 | 2))
+                .unwrap_or(2) as u32;
+        }
     }
 }
 
@@ -105,6 +125,7 @@ pub fn effective_offset_ms(offset_ms: i64, minimum_offset_ms: i64) -> i64 {
 mod tests {
     use super::{SavedSource, SessionFile};
     use crate::sources::SourceKind;
+    use std::collections::BTreeMap;
 
     #[test]
     fn session_source_identity_uses_camera_name_and_android_serial() {
@@ -183,6 +204,48 @@ mod tests {
             .insert("iso".into(), "400".into());
         let output = serde_json::to_value(session).expect("session should serialize");
         assert_eq!(output["sources"][0]["phone_controls"]["iso"], "400");
+    }
+
+    #[test]
+    fn jack_channel_count_is_saved_and_defaults_to_stereo_for_legacy_sessions() {
+        let mut saved = SavedSource {
+            source_type: "jack_audio".into(),
+            identifier: "input_2".into(),
+            label: "JACK audio input 2".into(),
+            enabled: true,
+            camera_mode: None,
+            controls: Default::default(),
+            phone_controls: Default::default(),
+            offset_ms: 0,
+            extra: BTreeMap::new(),
+        };
+        let mut legacy_source = SourceKind::JackAudio {
+            input: 2,
+            channels: 1,
+        };
+        saved.configure_source(&mut legacy_source);
+        assert!(matches!(
+            legacy_source,
+            SourceKind::JackAudio { channels: 2, .. }
+        ));
+        saved.extra.insert("jack_channels".into(), 1.into());
+        let mut mono_source = SourceKind::JackAudio {
+            input: 2,
+            channels: 2,
+        };
+        saved.configure_source(&mut mono_source);
+        assert!(matches!(
+            mono_source,
+            SourceKind::JackAudio { channels: 1, .. }
+        ));
+        let old_default = SavedSource {
+            identifier: "default".into(),
+            ..saved
+        };
+        assert!(old_default.matches(&SourceKind::JackAudio {
+            input: 1,
+            channels: 2,
+        }));
     }
 
     #[test]

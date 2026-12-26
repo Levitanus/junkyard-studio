@@ -798,7 +798,7 @@ fn recording_branch_description(
 ) -> Result<String, String> {
     if is_audio {
         Ok(format!(
-            "queue ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! wavenc ! filesink name=record_sink location=\"{escaped_path}\""
+            "queue ! audioconvert ! audio/x-raw,format=S24LE ! wavenc ! filesink name=record_sink location=\"{escaped_path}\""
         ))
     } else {
         let encoded: String = match video_format {
@@ -1297,6 +1297,16 @@ mod tests {
         assert!(description.contains("format=I420"));
         assert!(description.contains("matroskamux"));
         assert!(!description.contains("vp8enc"));
+    }
+
+    #[test]
+    fn audio_recording_is_24_bit_and_preserves_input_rate() {
+        let description = recording_branch_description(true, None, "/tmp/audio.wav").unwrap();
+        assert!(description.contains("format=S24LE"));
+        assert!(description.contains("wavenc"));
+        assert!(!description.contains("S16LE"));
+        assert!(!description.contains("rate="));
+        assert!(!description.contains("audioresample"));
     }
 
     #[test]

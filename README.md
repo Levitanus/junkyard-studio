@@ -1,38 +1,71 @@
-# video-recorder
+# Jankyard Studio
 
-Rust/GTK4 + GStreamer preview and synchronized multi-source recorder (Linux).
+Effective and simple audio-vider recorder for Linux, based on GStreamer scrcpy and ffmpeg.
 
-## Current source-monitor sprint
+![interface](interface.jpg)
 
-- Monitor-only setup previews available V4L2 cameras, X11 desktop capture, and JACK audio metering. Preview pipelines are warmed independently on a shared GStreamer clock; video/audio PTS and segment running-time are shown per source.
-- Camera setup probes V4L2 capture modes and controls with `v4l2-ctl`. Supported boolean, menu, and numeric controls are rendered directly; white balance and focus apply the selected manual value when automatic mode is disabled, while exposure refreshes and preserves the camera's current exposure value. Controls with a reported device default include a reset button. Camera format, available FPS, and resolution choices are applied to the active capture.
-- The GTK interface is built in `src/ui.rs`: an expandable active-source controls panel, auto-filtered camera format/FPS/resolution selectors, a multi-source preview grid, output-folder chooser, and a compact add/record bar. It uses a custom dark graphite palette with lime accents rather than following the desktop color scheme. Filename-mask editing is still a UI mockup and does not change output naming. The take counter advances when recording stops.
-- File → Save session / Load session stores a versioned JSON collection of source types, stable identifiers, enabled state, camera mode, and V4L2 control values. V4L2 sources are identified by their reported name and Android sources by their adb serial. Missing or failed sources load disabled and can be retried with the source enable toggle.
-- Source integrations live in `src/sources/` (GStreamer capture, JACK, V4L2 controls, and scrcpy); recording and File-menu actions live in `src/actions/`. `ui.rs` wires these modules to widgets and owns preview tile rendering/update.
-- Android 12+ camera discovery uses scrcpy capabilities, but scrcpy lacks manual ISO, shutter, and white-balance APIs.
-- Android 8+ phones also expose a local companion-app camera source. The app uses Camera2 and MediaCodec H.264, streamed over an ADB-forwarded local socket and decoded with GStreamer; the recorder launches it and installs the debug APK when it is available.
-- Recording adds separate per-source branches to the already warm source tee. V4L2 MJPEG and Android companion H.264 are packet-preserved in QuickTime MOV with `qtmux`; Android H.264 gets parser-level SPS/PPS insertion at IDRs and zero-based timestamp handling, not video re-encoding. Android display capture is recorded by a separate native scrcpy process to avoid frame loss in the stdout preview path. Its MKV starts at PTS 0 on scrcpy's first frame, which arrives seconds after the take starts. The app timestamps the scrcpy server's capture-start log line (`Display: using …`) against the take start. On stop, it stream-copies the MKV, without re-encoding, into a same-named `.mov` with a 30 fps session `tmcd` track starting at that moment plus the configured offset. Timestamps are rescaled by the phone-clock drift measured from the live preview stream, which uses the same device clock. Import the `.mov` into Resolve; the original `.mkv` is kept. GStreamer MOV files receive the same 30 fps session-relative SMPTE timecode track across source frame rates. Their source PTS is mapped to the shared session clock using a bounded linear drift fit; per-file manifest metadata records estimated clock drift in ppm, maximum fit residual, and sample count. This is an offline mapping/diagnostic, not evidence of true camera exposure synchronization. The app manifest also stores timeline offsets; standalone muxers may rebase media PTS. If one source errors or disconnects, only its recording process/branch is finalized and marked failed; remaining files continue recording.
-- The Grid test records temporary per-source files through the same production branches, then invokes FFmpeg with per-input `-ss` seeks to the common overlap origin derived from each video's take-relative start timecode and each JACK input's configured offset. It arranges the sought video into a 640×360 tile grid and mixes JACK audio. The final preview montage is MP4. Temporary inputs are removed only after FFmpeg succeeds; if composition fails, they remain in the hidden `.grid_test_*_sources` folder for inspection/retry.
-- MJPEG MOV uses GStreamer robust muxing: a one-hour reserved index area is periodically rewritten in the MOV itself. Startup checks manifest-listed interrupted MOVs by demuxing them and records whether the file is playable. It does not automatically repair a failed MOV. GStreamer `moov-recovery-file` / `qtmoovrecover` support is experimental and is not enabled because local recovery probes failed; originals are preserved.
+## why?
 
-## Requirements
+My OBS setup was too performance-expensive, encoded video to unwanted codecs on CPU with drop-frames, jitter and could not save settings of my webcams. So I wondered of something like hardware studio recorders: simple and reliable.
 
-- Linux/X11, Rust, GTK4 development libraries, FFmpeg (`ffmpeg` with `libx264` and AAC encoding for Grid test output), GStreamer 1.x plus `v4l2src`, `ximagesrc`, `jackaudiosrc`, `vp8enc`, `matroskamux`, `qtmux`, `qtdemux`, `wavenc`, `h264parse`, `tee`, and `appsink` plugins. Robust MOV requires qtmux properties (`reserved-max-duration`, `reserved-moov-update-period`, and `reserved-bytes-per-sec`) and a seekable `filesink` output.
-- `v4l2-ctl` for webcam capability/control discovery; `adb` and `scrcpy` for supported Android camera/display discovery.
-- Scrcpy video playback requires GStreamer H264 decoding (preferred) or VP9 decoding. Install `gstreamer1.0-libav` or `gstreamer1.0-plugins-bad` for H264; the app reports missing decoders before starting a scrcpy source.
-- To build the companion APK, install Android SDK Platform/Build-Tools 36 and accept their licenses, then run `(cd android && ./gradlew :app:assembleDebug)`. Start the recorder and select the local camera app source; it installs the debug APK on first use, opens the phone app, and requests camera permission. Alternatively install it with `adb install` or set `ANDROID_APP_APK`. Authorize USB debugging. GStreamer must have an H.264 decoder for this source.
+This recorder can record multiple sources: webcams (v4l2), screen (X11, currently), camera of android phone (with android-companion app, that streams camera with camera2 API) and screen (with scrcpy). As everything is already pre-encoded: webcams are usually with MJPEG, android devices ‒ with hardware h264 encoding, no additional encoding takes place, but all sources are synchronized by start and end timecodes, which could be used for later timeline synchronization (at least in davinci resolve).
+
+For synchronization preview, there is a test mode, which muxes a recorded fragment as video grid.
+
+All sources are kept by their unique system identifiers (webcam name, adb id etc.) and their settings are stored inside the session file.
+
+Currently there are 3 modes of monitoring: videos/audio meters grid, single source for fine tweaking and just health monitoring.
+
+## Dependencies
+
+### Runtime binaries and libraries
+
+The Linux executable uses GTK 4 and GStreamer 1.x. Install these GStreamer elements/plugins:
+
+- `v4l2src`, `ximagesrc`, and `jackaudiosrc` for camera, X11 screen, and JACK capture.
+- `qtmux`, `qtdemux`, `wavenc`, `matroskamux`, `h264parse`, `tee`, and `appsink` for recording and preview. Robust MOV recording also needs the `qtmux` properties `reserved-max-duration`, `reserved-moov-update-period`, and `reserved-bytes-per-sec`, plus seekable file output.
+- `vp8enc` and an H.264 decoder (`avdec_h264` from gst-libav, or another compatible decoder) for the applicable preview and playback paths. VP9 decoding can be used as a scrcpy fallback.
+
+The external command-line tools are `ffmpeg` (with `libx264` and AAC encoding for Grid test output), `v4l2-ctl` (from v4l-utils), `adb` (Android Debug Bridge), and `scrcpy`. Android tools are only needed for Android sources; FFmpeg is needed for Grid test output. JACK capture also requires a running JACK-compatible server and connected inputs.
+
+For a prebuilt release, install the runtime dependencies for your distribution, unpack the matching Linux release bundle, and run `./video-recorder` from the extracted directory. Keep `video-recorder-companion.apk` beside the executable for automatic Android companion installation; alternatively install the APK separately with `adb install`.
+
+#### Arch Linux
+
+Install the runtime dependencies with pacman:
+
+```sh
+sudo pacman -S gtk4 gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav ffmpeg v4l-utils android-tools scrcpy jack2
+```
+
+#### Debian and Ubuntu
+
+Install the runtime dependencies with apt:
+
+```sh
+sudo apt update
+sudo apt install libgtk-4-1 gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav ffmpeg v4l-utils adb scrcpy libjack-jackd2-0 jackd2
+```
+
+Some Debian/Ubuntu releases do not provide `scrcpy` or FFmpeg's `libx264` in their enabled repositories. Use the distribution's documented repository/package source for those components; avoid mixing packages from unrelated releases.
+
+#### Other distributions
+
+Use your distribution's package manager to install GTK 4, GStreamer 1.x with the plugin sets providing the elements listed above, FFmpeg with `libx264` and AAC, v4l-utils, and (when using JACK) a JACK server. For Android sources, also install Android platform-tools and scrcpy. Package names vary. Fedora-family distributions commonly use DNF; openSUSE uses Zypper. If a required GStreamer element is missing, install the corresponding “good”, “bad”, or libav plugin package, then verify it with `gst-inspect-1.0 ELEMENT_NAME` (for example, `gst-inspect-1.0 jackaudiosrc`).
+
+### Building from source
+
+Building the desktop application additionally requires Rust/Cargo, a C toolchain, pkg-config, and the GTK 4 and GStreamer development packages (including GStreamer app/video development headers). On Debian/Ubuntu these are provided by `build-essential`, `pkg-config`, `libgtk-4-dev`, `libgstreamer1.0-dev`, and `libgstreamer-plugins-base1.0-dev`; install the corresponding `-devel` packages on RPM-based distributions. Building the Android companion also requires a JDK 17 and Android SDK Platform/Build-Tools 36.
+
+### Android companion and release builds
+
+- To build the development companion APK, install Android SDK Platform/Build-Tools 36 and accept their licenses, then run `(cd android && ./gradlew :app:assembleDebug)`. For local use, set `ANDROID_APP_APK` to that APK or copy it beside the executable as `video-recorder-companion.apk`. The release bundle script builds the release APK and places it beside the recorder executable. On first use, the recorder installs the APK, opens the phone app, and requests camera permission. Authorize USB debugging. GStreamer must have an H.264 decoder for this source.
+- Release preparation: configure `ANDROID_KEYSTORE_FILE`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` in the build environment, then run `scripts/package-linux.sh`. It creates `dist/video-recorder-<version>-linux-x86_64/` with the optimized recorder, signed Android companion APK, and this README. Do not commit the Android keystore or passwords. The bundle still relies on host GTK4/GStreamer libraries and plugins, FFmpeg, `adb`, `scrcpy`, and `v4l2-ctl`; use a distro package, Flatpak, or AppImage if those also need to be bundled.
 - The local stream protocol uses a 16-byte big-endian handshake (`VRCAM001`, version, width, height, FPS), followed by 16-byte packet headers (type, flags, PTS in nanoseconds, payload size) and H.264 access units. It is served only on the phone's loopback TCP port 27643 and reached through a temporary ADB forward.
-
-## Debugging
-
-Run with `RUST_LOG=debug cargo run` to log source discovery, V4L2/scrcpy commands, control interactions, GStreamer pipeline setup, preview startup, and recording lifecycle. Set `GST_DEBUG=2` as well to enable GStreamer-native diagnostics.
-
-V4L2 exposure time can limit the achievable frame rate: on standard V4L2 exposure-absolute controls, one unit is typically 100 µs, so an exposure longer than the frame interval necessarily lowers the maximum FPS. Device-specific control implementations may differ.
 
 ## Known limitations
 
 - Filename masks accept `/` in the text entry and show `$date`, `$time`, `$datetime`, `$take`, and `$source` tokens, but mask expansion and per-source output paths are not implemented. Recording still creates the selected output folder before writing.
 - Phone controls are listed, but selected camera/size/FPS/zoom/torch widgets are not yet wired to live scrcpy process restarts. scrcpy itself has no manual ISO/shutter/WB controls.
 - The local Android companion currently selects the rear camera when available, streams up to 1280x720 at 30 fps, and exposes no camera controls. Its build/runtime flow has not yet been validated on a physical phone.
-- Android 10 camera streaming is not supported by scrcpy; network-mode connections are not exposed.
 - WAV files carry no embedded timecode (placement is in the manifest only). Drift fits span the whole take (bounded memory by decimation) and tests cover synthetic ppm skew with arrival jitter over 3 h, PTS resets and native remux frame preservation. Short takes give noisy ppm numbers (a few ms of arrival jitter over 17 s reads as ±150 ppm); the values become meaningful on long takes. Physical two-hour drift and Resolve interoperability of the native `.mov` still need a real long-take check. scrcpy emits frames only when the screen changes, so a static display shows gaps in the file; that is not frame loss.

@@ -741,7 +741,9 @@ pub fn start_capture_with_offset(
             None,
             None,
         ),
-        SourceKind::JackAudio => (jack::pipeline_description().into(), true, None, None),
+        SourceKind::JackAudio { input, channels } => {
+            (jack::pipeline_description(*input, *channels), true, None, None)
+        }
     };
 
     let (description, scrcpy_runtime, recording_video_format, source_video_format) =

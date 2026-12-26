@@ -3,7 +3,7 @@ plugins {
 }
 
 android {
-    namespace = "dev.videorecorder.companion"
+    namespace = "com.junkyard.studio.companion"
     compileSdk = 36
 
     compileOptions {
@@ -12,7 +12,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "dev.videorecorder.companion"
+        applicationId = "com.junkyard.studio.companion"
         minSdk = 26
         targetSdk = 35
         versionCode = 1

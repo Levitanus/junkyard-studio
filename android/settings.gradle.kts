@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "video-recorder-android"
+rootProject.name = "junkyard-studio-android"
 include(":app")

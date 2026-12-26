@@ -112,7 +112,7 @@ pub fn install(
 
 fn add_session_filter(chooser: &FileChooserNative) {
     let session_filter = gtk4::FileFilter::new();
-    session_filter.set_name(Some("Video Recorder sessions (*.vr-session)"));
+    session_filter.set_name(Some("Junkyard Studio sessions (*.vr-session)"));
     session_filter.add_pattern("*.vr-session");
     chooser.add_filter(&session_filter);
     let all_files = gtk4::FileFilter::new();

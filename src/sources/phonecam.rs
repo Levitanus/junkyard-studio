@@ -13,7 +13,7 @@ use std::{
 
 use gstreamer_app::AppSrc;
 
-const PACKAGE: &str = "dev.videorecorder.companion";
+const PACKAGE: &str = "com.junkyard.studio.companion";
 const DEVICE_PORT: &str = "27643";
 const MAGIC: &[u8; 8] = b"VRCAM001";
 const PROTOCOL_VERSION: u16 = 1;
@@ -552,7 +552,7 @@ fn ensure_installed(serial: &str) -> Result<(), String> {
     let apk = companion_apk_path();
     if !apk.is_file() {
         return Err(format!(
-            "The local Android camera app is not installed on '{serial}' and its APK was not found at '{}'. Put video-recorder-companion.apk beside the video-recorder executable or set ANDROID_APP_APK.",
+            "The local Android camera app is not installed on '{serial}' and its APK was not found at '{}'. Put junkyard-studio-companion.apk beside the Junkyard Studio executable or set ANDROID_APP_APK.",
             apk.display()
         ));
     }
@@ -580,7 +580,7 @@ fn companion_apk_path() -> PathBuf {
         .ok()
         .and_then(|executable| executable.parent().map(PathBuf::from))
         .unwrap_or_default()
-        .join("video-recorder-companion.apk")
+        .join("junkyard-studio-companion.apk")
 }
 
 fn launch_app(serial: &str) -> Result<(), String> {

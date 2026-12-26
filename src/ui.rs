@@ -229,7 +229,7 @@ pub fn build_ui(app: &Application) {
     log::debug!("Building main application window");
     let window = ApplicationWindow::builder()
         .application(app)
-        .title("Video Recorder")
+        .title("Junkyard Studio")
         .default_width(1440)
         .default_height(900)
         .build();

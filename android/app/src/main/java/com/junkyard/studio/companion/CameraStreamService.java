@@ -1,4 +1,4 @@
-package dev.videorecorder.companion;
+package com.junkyard.studio.companion;
 
 import android.Manifest;
 import android.app.Notification;

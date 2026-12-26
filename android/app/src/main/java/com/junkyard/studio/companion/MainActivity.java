@@ -1,4 +1,4 @@
-package dev.videorecorder.companion;
+package com.junkyard.studio.companion;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
@@ -16,7 +16,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 public final class MainActivity extends Activity {
-    static final String ACTION_STREAM_ERROR = "dev.videorecorder.companion.STREAM_ERROR";
+    static final String ACTION_STREAM_ERROR = "com.junkyard.studio.companion.STREAM_ERROR";
     private static final int REQUEST_PERMISSIONS = 1;
 
     private TextView status;

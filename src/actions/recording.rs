@@ -86,6 +86,10 @@ impl Session {
         &self.files
     }
 
+    pub fn manifest(&self) -> &RecordingManifest {
+        &self.manifest
+    }
+
     pub fn check_health(&mut self) -> Vec<(String, String)> {
         let mut failures = Vec::new();
         for branch in &self.branches {

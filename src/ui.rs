@@ -1400,8 +1400,6 @@ pub fn build_ui(app: &Application) {
         let grid_recording = grid_recording.clone();
         let tiles = tiles.clone();
         let output_path = output_path.clone();
-        let clock = clock.clone();
-        let shared_base_time = shared_base_time;
         let grid_record_button = grid_record_button.clone();
         let record_button = record_button.clone();
         let source_enabled = source_enabled.clone();
@@ -1451,10 +1449,25 @@ pub fn build_ui(app: &Application) {
                         key: tile.label.clone(),
                         pipeline: runtime.pipeline.clone(),
                         tee: runtime.tee.clone(),
+                        recording_tee: runtime.recording_tee.clone(),
+                        video_format: runtime.recording_video_format,
+                        native_scrcpy: runtime.scrcpy_config.clone(),
                         is_audio: tile.meter.is_some(),
                         timeline_offset_ms: tile.effective_offset_ms,
-                        source_clock: runtime.pipeline.clock(),
-                        source_base_time: runtime.pipeline.base_time(),
+                        timecode_fps: tile
+                            .active_mode
+                            .as_ref()
+                            .and_then(|mode| {
+                                i32::try_from(mode.fps)
+                                    .ok()
+                                    .map(|fps| gst::Fraction::new(fps, 1))
+                            })
+                            .or_else(|| {
+                                runtime
+                                    .recording_video_format
+                                    .map(|_| gst::Fraction::new(30, 1))
+                            })
+                            .or_else(|| (!tile.meter.is_some()).then(|| gst::Fraction::new(30, 1))),
                     })
                 })
                 .collect::<Result<Vec<_>, String>>();
@@ -1480,8 +1493,6 @@ pub fn build_ui(app: &Application) {
             match crate::actions::grid_recording::start(
                 &inputs,
                 PathBuf::from(output_path.text().as_str()),
-                &clock,
-                shared_base_time,
             ) {
                 Ok(session) => {
                     log::info!(

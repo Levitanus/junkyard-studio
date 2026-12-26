@@ -319,6 +319,67 @@ pub struct RemuxResult {
     pub frames: u64,
     pub start_frame: u64,
     pub end_frame: u64,
+    pub duration_ns: u64,
+}
+
+fn native_last_video_pts(input: &std::path::Path) -> Result<u64, String> {
+    let escaped = input
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let description = format!(
+        "filesrc location=\"{escaped}\" ! matroskademux name=demux demux.video_0 ! h264parse ! identity name=inspect ! fakesink sync=false"
+    );
+    let pipeline = gst::parse::launch(&description)
+        .map_err(|error| format!("Could not inspect native scrcpy timestamps: {error}"))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| "Native timestamp inspection did not create a pipeline".to_string())?;
+    let last_pts = Arc::new(Mutex::new(None::<(u64, u64)>));
+    let observed_pts = last_pts.clone();
+    let inspect_pad = pipeline
+        .by_name("inspect")
+        .and_then(|identity| identity.static_pad("src"))
+        .ok_or_else(|| "Native timestamp inspection has no output pad".to_string())?;
+    inspect_pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        if let Some(buffer) = info.buffer()
+            && let Some(pts) = buffer.pts()
+            && let Ok(mut last_pts) = observed_pts.lock()
+        {
+            let end_ns = pts
+                .nseconds()
+                .saturating_add(buffer.duration().map_or(0, |duration| duration.nseconds()));
+            if last_pts.is_none_or(|(last_pts, _)| pts.nseconds() >= last_pts) {
+                *last_pts = Some((pts.nseconds(), end_ns));
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+    pipeline
+        .set_state(gst::State::Playing)
+        .map_err(|error| format!("Could not start native timestamp inspection: {error}"))?;
+    let result = match pipeline.bus() {
+        Some(bus) => match bus.timed_pop_filtered(
+            gst::ClockTime::from_seconds(600),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        ) {
+            Some(message) if message.type_() == gst::MessageType::Eos => Ok(()),
+            Some(message) => Err(match message.view() {
+                gst::MessageView::Error(error) => {
+                    format!("Native timestamp inspection failed: {}", error.error())
+                }
+                _ => "Native timestamp inspection failed".into(),
+            }),
+            None => Err("Timed out inspecting native scrcpy timestamps".into()),
+        },
+        None => Err("Native timestamp inspection has no bus".into()),
+    };
+    let _ = pipeline.set_state(gst::State::Null);
+    result?;
+    last_pts
+        .lock()
+        .map_err(|_| "Native timestamp lock was poisoned".to_string())?
+        .map(|(_, end_ns)| end_ns)
+        .ok_or_else(|| "Native scrcpy recording contained no timestamped video frames".into())
 }
 
 /// Stream-copies a native scrcpy H.264 MKV into a MOV that carries a 30 fps
@@ -331,6 +392,7 @@ pub fn remux_native_to_timecoded_mov(
     output: &std::path::Path,
     start_frame: u64,
     scale: Option<f64>,
+    target_duration_ns: Option<u64>,
 ) -> Result<RemuxResult, String> {
     let escape = |path: &std::path::Path| {
         path.to_string_lossy()
@@ -351,8 +413,13 @@ pub fn remux_native_to_timecoded_mov(
         .and_then(|retime| retime.static_pad("src"))
         .ok_or_else(|| "Native remux pipeline is missing its retime pad".to_string())?;
     let scale = scale.unwrap_or(1.0);
+    let last_input_pts = if target_duration_ns.is_some() {
+        Some(native_last_video_pts(input)?)
+    } else {
+        None
+    };
     let first_pts = Mutex::new(None::<u64>);
-    let stats = Arc::new(Mutex::new((0_u64, None::<u64>, None::<u64>)));
+    let stats = Arc::new(Mutex::new((0_u64, None::<u64>, None::<u64>, 0_u64)));
     let probe_stats = stats.clone();
     retime_pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
         let Some(buffer) = info.buffer_mut() else {
@@ -372,6 +439,19 @@ pub fn remux_native_to_timecoded_mov(
         buffer.set_pts(gst::ClockTime::from_nseconds(session_pts));
         if let Some(dts) = buffer.dts() {
             buffer.set_dts(gst::ClockTime::from_nseconds(rescale(dts.nseconds())));
+        }
+        if last_input_pts.is_some_and(|end_ns| {
+            pts.nseconds()
+                .saturating_add(buffer.duration().map_or(0, |duration| duration.nseconds()))
+                >= end_ns
+        }) && let Some(target_duration_ns) = target_duration_ns
+        {
+            let elapsed_ns = session_pts.saturating_sub(origin);
+            if target_duration_ns > elapsed_ns {
+                buffer.set_duration(gst::ClockTime::from_nseconds(
+                    target_duration_ns - elapsed_ns,
+                ));
+            }
         }
         let frame = start_frame.saturating_add(session_ns_to_timecode_frame(
             session_pts.saturating_sub(origin),
@@ -394,6 +474,11 @@ pub fn remux_native_to_timecoded_mov(
             stats.0 += 1;
             stats.1 = Some(stats.1.map_or(frame, |start: u64| start.min(frame)));
             stats.2 = Some(stats.2.map_or(frame, |end: u64| end.max(frame)));
+            if let Some(duration) = buffer.duration() {
+                stats.3 = session_pts
+                    .saturating_sub(origin)
+                    .saturating_add(duration.nseconds());
+            }
         }
         gst::PadProbeReturn::Ok
     });
@@ -416,7 +501,7 @@ pub fn remux_native_to_timecoded_mov(
     };
     let _ = pipeline.set_state(gst::State::Null);
     result?;
-    let (frames, start, end) = *stats
+    let (frames, start, end, duration_ns) = *stats
         .lock()
         .map_err(|_| "Native remux statistics lock was poisoned".to_string())?;
     match (frames, start, end) {
@@ -424,6 +509,7 @@ pub fn remux_native_to_timecoded_mov(
             frames,
             start_frame,
             end_frame,
+            duration_ns,
         }),
         _ => Err("Native scrcpy recording contained no video frames".into()),
     }
@@ -1038,16 +1124,27 @@ mod tests {
 
         // Native capture began 2.9 s into the take with +150 ms offset -> frame 92.
         let start_frame = super::native_start_frame(2_900_000_000, 150);
-        let result =
-            super::remux_native_to_timecoded_mov(&input, &output, start_frame, Some(1.0001))
-                .unwrap();
+        let hold_last_frame_until_ns = 2_000_000_000;
+        let result = super::remux_native_to_timecoded_mov(
+            &input,
+            &output,
+            start_frame,
+            Some(1.0001),
+            Some(hold_last_frame_until_ns),
+        )
+        .unwrap();
         assert_eq!(result.frames, 45);
         assert_eq!(result.start_frame, 92);
         assert_eq!(result.end_frame, 92 + 44);
+        assert!(
+            result.duration_ns >= hold_last_frame_until_ns,
+            "the final MOV sample should hold through the target take end"
+        );
 
         // Re-read the MOV: frames intact and a timecode track present.
         let tags = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let frames = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let remuxed_end_ns = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let read = gst::parse::launch(&format!(
             "filesrc location=\"{}\" ! qtdemux name=demux demux.video_0 ! fakesink name=sink sync=false",
             output.display()
@@ -1057,12 +1154,19 @@ mod tests {
         .unwrap();
         let sink_pad = read.by_name("sink").unwrap().static_pad("sink").unwrap();
         let counter = frames.clone();
+        let end_time = remuxed_end_ns.clone();
         let tag_store = tags.clone();
         sink_pad.add_probe(
             gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
             move |_, info| {
-                if info.buffer().is_some() {
+                if let Some(buffer) = info.buffer() {
                     counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let (Some(pts), Some(duration)) = (buffer.pts(), buffer.duration()) {
+                        end_time.fetch_max(
+                            pts.nseconds().saturating_add(duration.nseconds()),
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
+                    }
                 } else if let Some(event) = info.event()
                     && let gst::EventView::Tag(tag) = event.view()
                 {
@@ -1083,6 +1187,50 @@ mod tests {
         assert_eq!(message.type_(), gst::MessageType::Eos);
         read.set_state(gst::State::Null).unwrap();
         assert_eq!(frames.load(std::sync::atomic::Ordering::SeqCst), 45);
+        assert!(
+            remuxed_end_ns.load(std::sync::atomic::Ordering::SeqCst) >= hold_last_frame_until_ns,
+            "the MOV's final demuxed sample duration should reach the target take end"
+        );
+        let decoded_pts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pts_copy = decoded_pts.clone();
+        let last_frame = gst::parse::launch(&format!(
+            "filesrc location=\"{}\" ! qtdemux name=demux demux.video_0 ! h264parse ! avdec_h264 ! fakesink name=sink sync=false",
+            output.display()
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let last_frame_pad = last_frame
+            .by_name("sink")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap();
+        last_frame_pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(pts) = info.buffer().and_then(|buffer| buffer.pts())
+                && let Ok(mut decoded_pts) = pts_copy.lock()
+            {
+                decoded_pts.push(pts.nseconds());
+            }
+            gst::PadProbeReturn::Ok
+        });
+        last_frame.set_state(gst::State::Playing).unwrap();
+        let decode_message = last_frame
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(20),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .unwrap();
+        assert_eq!(decode_message.type_(), gst::MessageType::Eos);
+        last_frame.set_state(gst::State::Null).unwrap();
+        let decoded_pts = decoded_pts.lock().unwrap();
+        assert_eq!(decoded_pts.len(), 45);
+        assert!(decoded_pts[44] > decoded_pts[43]);
+        assert!(
+            decoded_pts[44] + 1_000_000_000 >= hold_last_frame_until_ns,
+            "last decoded frame must have a timestamp covering the requested tail"
+        );
         let bytes = std::fs::read(&output).unwrap();
         assert!(
             bytes.windows(4).any(|window| window == b"tmcd"),
@@ -1109,6 +1257,7 @@ mod tests {
             std::path::Path::new(&input),
             std::path::Path::new(&output),
             start,
+            None,
             None,
         )
         .unwrap();

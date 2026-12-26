@@ -55,6 +55,7 @@ struct SourceTile {
     worker: Option<JoinHandle<()>>,
     runtime: Option<sources::gstreamer::Runtime>,
     phonecam_controls: sources::phonecam::CameraControls,
+    name_mask: String,
     latest: Arc<Mutex<Option<SourceUpdate>>>,
     clock: gst::Clock,
     shared_base_time: gst::ClockTime,
@@ -245,6 +246,9 @@ pub fn build_ui(app: &Application) {
     let live_status = Label::new(Some("Waiting for source status…"));
     live_status.set_halign(gtk4::Align::Start);
     live_status.add_css_class("dim-label");
+    let operation_status = Label::new(Some(""));
+    operation_status.set_halign(gtk4::Align::Start);
+    operation_status.add_css_class("dim-label");
 
     root.append(&gtk4::PopoverMenuBar::from_model(Some(&file_menu::menu())));
 
@@ -287,23 +291,23 @@ pub fn build_ui(app: &Application) {
     controls_scroll_content.set_size_request(300, -1);
     controls_scroll_content.set_hexpand(true);
     let name_mask_panel = GtkBox::new(Orientation::Vertical, 4);
-    let control_panel = GtkBox::new(Orientation::Vertical, 6);
-    control_panel.set_sensitive(false);
-    let mask_label = Label::new(Some("Output name mask"));
+    let mask_label = Label::new(Some("Output name mask · selected source"));
     mask_label.set_halign(gtk4::Align::Start);
-    let name_mask = gtk4::Entry::builder()
+    let name_mask_entry = gtk4::Entry::builder()
         .placeholder_text("$source_$datetime_$take")
         .hexpand(true)
         .build();
-    name_mask.set_tooltip_text(Some(
-        "$date, $time, $datetime, $take (take number), and $source are available. / separates folders.",
+    name_mask_entry.set_tooltip_text(Some(
+        "$date, $time, $datetime, $take (take number), and $source are available. / separates folders. This mask belongs only to the selected source.",
     ));
     name_mask_panel.append(&mask_label);
-    name_mask_panel.append(&name_mask);
+    name_mask_panel.append(&name_mask_entry);
     name_mask_panel.append(&Label::new(Some(
         "$date = 2026-12-25  ·  $time = 23_45_03  ·  $datetime = 2026-12-25_23_45_03  ·  $take  ·  $source",
     )));
     controls_scroll_content.append(&name_mask_panel);
+    let control_panel = GtkBox::new(Orientation::Vertical, 6);
+    control_panel.set_sensitive(false);
     controls_scroll_content.append(&control_panel);
     let source_controls_scroll = ScrolledWindow::builder()
         .child(&controls_scroll_content)
@@ -400,6 +404,7 @@ pub fn build_ui(app: &Application) {
     grid.set_vexpand(true);
     root.append(&overview);
     root.append(&live_status);
+    root.append(&operation_status);
     let scroll = ScrolledWindow::builder()
         .child(&grid)
         .hexpand(true)
@@ -420,10 +425,16 @@ pub fn build_ui(app: &Application) {
     );
     browse_button.connect_clicked({
         let directory_dialog = directory_dialog.clone();
+        let window = window.clone();
         move |_| {
             if let Some(folder) = crate::preferences::last_directory("recording") {
                 let folder = gtk4::gio::File::for_path(folder);
-                let _ = directory_dialog.set_current_folder(Some(&folder));
+                if let Err(error) = directory_dialog.set_current_folder(Some(&folder)) {
+                    file_menu::show_error(
+                        &window,
+                        &format!("Could not display the previous recording folder: {error}"),
+                    );
+                }
             }
             log::debug!("Opening output directory chooser");
             directory_dialog.show();
@@ -431,6 +442,7 @@ pub fn build_ui(app: &Application) {
     });
     directory_dialog.connect_response({
         let output_path = output_path.clone();
+        let window = window.clone();
         move |dialog, response| {
             if response == gtk4::ResponseType::Accept
                 && let Some(path) = dialog.file().and_then(|file| file.path())
@@ -438,6 +450,11 @@ pub fn build_ui(app: &Application) {
                 crate::preferences::remember_directory("recording", path.clone());
                 log::info!("Selected output directory '{}'", path.display());
                 output_path.set_text(&path.to_string_lossy());
+            } else if response == gtk4::ResponseType::Accept {
+                file_menu::show_error(
+                    &window,
+                    "The selected recording folder is not a local path.",
+                );
             }
         }
     });
@@ -459,18 +476,20 @@ pub fn build_ui(app: &Application) {
         let grid_recording = grid_recording.clone();
         let grid = grid.clone();
         let monitor_selector = monitor_selector.clone();
+        let name_mask_entry = name_mask_entry.clone();
         move |selector| {
             let selected = selector.selected() as usize;
             let selected_source = {
                 tiles
                     .borrow()
                     .get(selected)
-                    .map(|tile| (tile.kind.clone(), tile.enabled))
+                    .map(|tile| (tile.kind.clone(), tile.enabled, tile.name_mask.clone()))
             };
-            if let Some((source, enabled)) = selected_source {
+            if let Some((source, enabled, name_mask)) = selected_source {
                 if let Some(source) = source {
                     log::debug!("Selected active source '{}'", source.label());
                 }
+                name_mask_entry.set_text(&name_mask);
                 build_active_source_controls(&control_panel, &tiles, selected, &recording);
                 update_monitor_layout(
                     &grid,
@@ -482,6 +501,15 @@ pub fn build_ui(app: &Application) {
                 control_panel.set_sensitive(
                     recording.borrow().is_none() && grid_recording.borrow().is_none(),
                 );
+            }
+        }
+    });
+    name_mask_entry.connect_changed({
+        let tiles = tiles.clone();
+        let selector = active_source_selector.clone();
+        move |entry| {
+            if let Some(tile) = tiles.borrow_mut().get_mut(selector.selected() as usize) {
+                tile.name_mask = entry.text().to_string();
             }
         }
     });
@@ -498,7 +526,17 @@ pub fn build_ui(app: &Application) {
             );
         }
     });
+    let callback_add_button = add_button.clone();
+    let callback_remove_button = remove_button.clone();
+    let callback_refresh_button = refresh_button.clone();
+    let callback_new_source_selector = new_source_selector.clone();
+    let callback_source_enabled = source_enabled.clone();
     source_enabled.connect_toggled({
+        let add_button = callback_add_button;
+        let remove_button = callback_remove_button;
+        let refresh_button = callback_refresh_button;
+        let new_source_selector = callback_new_source_selector;
+        let source_enabled = callback_source_enabled;
         let window = window.clone();
         let tiles = tiles.clone();
         let grid = grid.clone();
@@ -511,6 +549,7 @@ pub fn build_ui(app: &Application) {
         let source_model = source_model.clone();
         let overview = overview.clone();
         let capture_clock = clock.clone();
+        let operation_status = operation_status.clone();
         move |button| {
             let selected = active_source_selector.selected() as usize;
             let desired_enabled = button.is_active();
@@ -586,102 +625,187 @@ pub fn build_ui(app: &Application) {
                 return;
             }
 
-            let discovered = sources::discover_sources();
-            update_available_source_list(&source_model, &sources, discovered.clone());
-            let Some(mut source) = discovered
-                .iter()
-                .find(|source| saved.matches(source))
-                .cloned()
-            else {
-                let message = format!(
-                    "Source '{}' ({}) is not currently available.",
-                    saved.label, saved.identifier
-                );
-                overview.set_text(&message);
-                file_menu::show_error(&window, &message);
-                button.set_active(false);
-                build_active_source_controls(&control_panel, &tiles, selected, &recording);
-                control_panel.set_sensitive(
-                    recording.borrow().is_none() && grid_recording.borrow().is_none(),
-                );
-                return;
-            };
-            apply_saved_controls(&source, &saved);
-            refresh_source_controls(&mut source);
-            let mode = selected_camera_mode(&source, &saved);
-            let capture = start_source_capture(
-                &source,
-                mode.as_ref(),
-                &capture_clock,
-                shared_base_time,
-                saved.offset_ms,
-            );
-            let capture = match capture {
-                Ok(capture) => capture,
-                Err(error) => {
-                    log::error!("Could not enable source '{}': {error}", saved.label);
-                    saved.enabled = false;
-                    let replacement = create_source_tile(
-                        Some(source),
-                        saved.clone(),
-                        mode,
-                        None,
-                        format!("Disabled · {error}"),
-                        &capture_clock,
+            let request_source = saved.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_worker = cancel.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker_clock = capture_clock.clone();
+            let poll_operation_status = operation_status.clone();
+            let poll_add_button = add_button.clone();
+            let poll_remove_button = remove_button.clone();
+            let poll_refresh_button = refresh_button.clone();
+            let poll_new_selector = new_source_selector.clone();
+            let poll_source_model = source_model.clone();
+            let poll_sources = sources.clone();
+            let poll_clock = capture_clock.clone();
+            let poll_tiles = tiles.clone();
+            let poll_grid = grid.clone();
+            let poll_overview = overview.clone();
+            let poll_control_panel = control_panel.clone();
+            let poll_recording = recording.clone();
+            let poll_grid_recording = grid_recording.clone();
+            let poll_window = window.clone();
+            let poll_monitor = monitor_selector.clone();
+            let poll_selector = active_source_selector.clone();
+            let poll_source_enabled = source_enabled.clone();
+            operation_status.set_text(&format!("Starting {}…", saved.label));
+            add_button.set_sensitive(false);
+            remove_button.set_sensitive(false);
+            refresh_button.set_sensitive(false);
+            new_source_selector.set_sensitive(false);
+            let cancel_button = Button::with_label("Cancel");
+            let progress = gtk4::Box::new(Orientation::Horizontal, 8);
+            let spinner = gtk4::Spinner::new();
+            spinner.start();
+            progress.append(&spinner);
+            progress.append(&Label::new(Some(&format!("Connecting {}…", saved.label))));
+            progress.append(&cancel_button);
+            let dialog = gtk4::Window::builder()
+                .title("Connecting source")
+                .transient_for(&window)
+                .modal(true)
+                .resizable(false)
+                .child(&progress)
+                .build();
+            cancel_button.connect_clicked({
+                let cancel = cancel.clone();
+                let dialog = dialog.clone();
+                move |_| {
+                    cancel.store(true, Ordering::Release);
+                    dialog.close();
+                }
+            });
+            dialog.present();
+            std::thread::spawn(move || {
+                let result: Result<_, String> = (|| {
+                    if cancel_worker.load(Ordering::Acquire) {
+                        return Err("Source startup cancelled".into());
+                    }
+                    let discovered = sources::discover_sources();
+                    let source = discovered
+                        .iter()
+                        .find(|source| request_source.matches(source))
+                        .cloned()
+                        .ok_or_else(|| {
+                            format!(
+                                "Source '{}' ({}) is not currently available.",
+                                request_source.label, request_source.identifier
+                            )
+                        })?;
+                    let mut source = source;
+                    apply_saved_controls(&source, &request_source);
+                    refresh_source_controls(&mut source);
+                    let mode = selected_camera_mode(&source, &request_source);
+                    let capture = start_source_capture(
+                        &source,
+                        mode.as_ref(),
+                        &worker_clock,
                         shared_base_time,
-                    );
-                    if let Ok(replacement) = replacement
-                        && let Some(tile) = tiles.borrow_mut().get_mut(selected)
-                    {
-                        let old_frame = tile.frame.clone();
-                        grid.remove(&old_frame);
-                        *tile = replacement;
-                        attach_tile_frame(&grid, selected, &tile.frame);
+                        request_source.offset_ms,
+                    )?;
+                    if cancel_worker.load(Ordering::Acquire) {
+                        capture.runtime.stop(&request_source.label);
+                        return Err("Source startup cancelled".into());
                     }
-                    file_menu::show_error(&window, &error);
-                    button.set_active(false);
-                    control_panel.set_sensitive(false);
-                    build_active_source_controls(&control_panel, &tiles, selected, &recording);
-                    return;
-                }
-            };
-            saved.enabled = true;
-            let replacement = create_source_tile(
-                Some(source),
-                saved.clone(),
-                mode,
-                Some(capture),
-                "Source enabled".into(),
-                &capture_clock,
-                shared_base_time,
-            );
-            match replacement {
-                Ok(replacement) => {
-                    if let Some(tile) = tiles.borrow_mut().get_mut(selected) {
-                        let old_frame = tile.frame.clone();
-                        grid.remove(&old_frame);
-                        *tile = replacement;
-                        attach_tile_frame(&grid, selected, &tile.frame);
+                    Ok((source, discovered, mode, capture))
+                })();
+                let _ = tx.send(result);
+            });
+            let poll_cancel = cancel.clone();
+            glib::timeout_add_local(Duration::from_millis(50), move || {
+                if let Ok(result) = rx.try_recv() {
+                    dialog.close();
+                    poll_operation_status.set_text("");
+                    poll_add_button.set_sensitive(true);
+                    poll_remove_button.set_sensitive(true);
+                    poll_refresh_button.set_sensitive(true);
+                    poll_new_selector.set_sensitive(true);
+                    match result {
+                        Ok((source, discovered, mode, capture))
+                            if !poll_cancel.load(Ordering::Acquire) =>
+                        {
+                            update_available_source_list(
+                                &poll_source_model,
+                                &poll_sources,
+                                discovered,
+                            );
+                            saved.enabled = true;
+                            let replacement = create_source_tile(
+                                Some(source),
+                                saved.clone(),
+                                mode,
+                                Some(capture),
+                                "Source enabled".into(),
+                                &poll_clock,
+                                shared_base_time,
+                            );
+                            match replacement {
+                                Ok(replacement) => {
+                                    if let Some(tile) = poll_tiles.borrow_mut().get_mut(selected) {
+                                        let old_frame = tile.frame.clone();
+                                        poll_grid.remove(&old_frame);
+                                        *tile = replacement;
+                                        attach_tile_frame(&poll_grid, selected, &tile.frame);
+                                    }
+                                }
+                                Err(error) => {
+                                    poll_overview.set_text(&error);
+                                    poll_source_enabled.set_active(false);
+                                    return glib::ControlFlow::Break;
+                                }
+                            }
+                            apply_saved_phone_controls(&poll_tiles, selected);
+                            apply_normalized_offsets(&mut poll_tiles.borrow_mut());
+                            update_monitor_layout(
+                                &poll_grid,
+                                &poll_tiles.borrow(),
+                                poll_monitor.selected(),
+                                poll_selector.selected() as usize,
+                            );
+                            build_active_source_controls(
+                                &poll_control_panel,
+                                &poll_tiles,
+                                selected,
+                                &poll_recording,
+                            );
+                            poll_control_panel.set_sensitive(
+                                poll_recording.borrow().is_none()
+                                    && poll_grid_recording.borrow().is_none(),
+                            );
+                            poll_overview.set_text(&format!("Enabled source '{}'.", saved.label));
+                        }
+                        Ok((_source, discovered, _mode, capture)) => {
+                            capture.runtime.stop(&saved.label);
+                            update_available_source_list(
+                                &poll_source_model,
+                                &poll_sources,
+                                discovered,
+                            );
+                            poll_source_enabled.set_active(false);
+                            poll_overview.set_text("Source startup cancelled.");
+                        }
+                        Err(error) => {
+                            if !error.contains("cancelled") {
+                                file_menu::show_error(&poll_window, &error);
+                            }
+                            poll_source_enabled.set_active(false);
+                            poll_overview.set_text(&error);
+                            build_active_source_controls(
+                                &poll_control_panel,
+                                &poll_tiles,
+                                selected,
+                                &poll_recording,
+                            );
+                        }
                     }
+                    glib::ControlFlow::Break
+                } else if poll_cancel.load(Ordering::Acquire) {
+                    poll_operation_status.set_text("Cancelling source startup…");
+                    glib::ControlFlow::Continue
+                } else {
+                    glib::ControlFlow::Continue
                 }
-                Err(error) => {
-                    file_menu::show_error(&window, &error);
-                    button.set_active(false);
-                    return;
-                }
-            }
-            apply_saved_phone_controls(&tiles, selected);
-            apply_normalized_offsets(&mut tiles.borrow_mut());
-            update_monitor_layout(
-                &grid,
-                &tiles.borrow(),
-                monitor_selector.selected(),
-                active_source_selector.selected() as usize,
-            );
-            build_active_source_controls(&control_panel, &tiles, selected, &recording);
-            control_panel
-                .set_sensitive(recording.borrow().is_none() && grid_recording.borrow().is_none());
-            overview.set_text(&format!("Enabled source '{}'.", saved.label));
+            });
         }
     });
 
@@ -695,9 +819,16 @@ pub fn build_ui(app: &Application) {
         let source_enabled = source_enabled.clone();
         let clock = clock.clone();
         let overview = overview.clone();
+        let window = window.clone();
+        let operation_status = operation_status.clone();
+        let add_button = add_button.clone();
+        let refresh_button = refresh_button.clone();
+        let remove_button = remove_button.clone();
+        let new_source_selector = new_source_selector.clone();
         let recording = recording.clone();
         let grid_recording = grid_recording.clone();
-        add_button.connect_clicked(move |_| {
+        let add_button_signal = add_button.clone();
+        add_button_signal.connect_clicked(move |_| {
             if recording.borrow().is_some() || grid_recording.borrow().is_some() {
                 overview.set_text("Stop recording before changing sources.");
                 return;
@@ -720,49 +851,134 @@ pub fn build_ui(app: &Application) {
                 return;
             };
             let mode = selected_camera_mode(&source, &saved);
-            match start_source_capture(
-                &source,
-                mode.as_ref(),
-                &clock,
-                shared_base_time,
-                saved.offset_ms,
-            )
-            .and_then(|capture| {
-                create_source_tile(
-                    Some(source.clone()),
-                    saved.clone(),
-                    mode,
-                    Some(capture),
-                    "Starting…".into(),
-                    &clock,
-                    shared_base_time,
-                )
-            }) {
-                Ok(tile) => {
-                    let position = tiles.borrow().len();
-                    let col = (position % 2) as i32;
-                    let row = (position / 2) as i32;
-                    let added_label = tile.label.clone();
-                    grid.attach(&tile.frame, col, row, 1, 1);
-                    tiles.borrow_mut().push(tile);
-                    apply_normalized_offsets(&mut tiles.borrow_mut());
-                    let labels = active_source_labels(&tiles);
-                    sync_active_source_list(&active_source_model, &labels);
-                    active_source_selector.set_selected(position as u32);
-                    build_active_source_controls(&control_panel, &tiles, position, &recording);
-                    source_enabled.set_active(true);
-                    control_panel.set_sensitive(true);
-                    log::info!("Added source '{added_label}' at active-source index {position}");
-                    grid.show();
-                    overview.set_text(
-                        "Sources share one GStreamer clock and base time; PTS is shown per stream.",
-                    );
+            operation_status.set_text(&format!("Starting {source_label}…"));
+            add_button.set_sensitive(false);
+            refresh_button.set_sensitive(false);
+            remove_button.set_sensitive(false);
+            new_source_selector.set_sensitive(false);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let worker_cancel = cancel.clone();
+            let cancel_button = Button::with_label("Cancel");
+            let progress = gtk4::Box::new(Orientation::Horizontal, 8);
+            let spinner = gtk4::Spinner::new();
+            spinner.start();
+            progress.append(&spinner);
+            progress.append(&Label::new(Some(&format!("Starting {source_label}…"))));
+            progress.append(&cancel_button);
+            let dialog = gtk4::Window::builder()
+                .title("Starting source")
+                .transient_for(&window)
+                .modal(true)
+                .resizable(false)
+                .child(&progress)
+                .build();
+            cancel_button.connect_clicked({
+                let cancel = cancel.clone();
+                let dialog = dialog.clone();
+                move |_| {
+                    cancel.store(true, Ordering::Release);
+                    dialog.close();
                 }
-                Err(error) => {
-                    log::error!("Could not start source '{source_label}': {error}");
-                    overview.set_text(&format!("Could not start source: {error}"));
+            });
+            dialog.present();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker_source = source.clone();
+            let worker_saved = saved.clone();
+            let worker_clock = clock.clone();
+            std::thread::spawn(move || {
+                let result: Result<_, String> = (|| {
+                    apply_saved_controls(&worker_source, &worker_saved);
+                    let capture = start_source_capture(
+                        &worker_source,
+                        mode.as_ref(),
+                        &worker_clock,
+                        shared_base_time,
+                        worker_saved.offset_ms,
+                    )?;
+                    if worker_cancel.load(Ordering::Acquire) {
+                        capture.runtime.stop(&worker_saved.label);
+                        return Err("Source startup cancelled".into());
+                    }
+                    Ok((worker_source, worker_saved, mode, capture))
+                })();
+                let _ = tx.send(result);
+            });
+            let poll_add = add_button.clone();
+            let poll_refresh = refresh_button.clone();
+            let poll_remove = remove_button.clone();
+            let poll_new = new_source_selector.clone();
+            let poll_tiles = tiles.clone();
+            let poll_grid = grid.clone();
+            let poll_model = active_source_model.clone();
+            let poll_selector = active_source_selector.clone();
+            let poll_panel = control_panel.clone();
+            let poll_source_toggle = source_enabled.clone();
+            let poll_overview = overview.clone();
+            let poll_status = operation_status.clone();
+            let poll_sources = sources.clone();
+            let poll_recording = recording.clone();
+            let poll_window = window.clone();
+            let poll_clock = clock.clone();
+            glib::timeout_add_local(Duration::from_millis(50), move || {
+                if let Ok(result) = rx.try_recv() {
+                    dialog.close();
+                    poll_status.set_text("");
+                    poll_add.set_sensitive(true);
+                    poll_refresh.set_sensitive(true);
+                    poll_remove.set_sensitive(true);
+                    poll_new.set_sensitive(true);
+                    match result {
+                        Ok((source, saved, mode, capture)) if !cancel.load(Ordering::Acquire) => {
+                            match create_source_tile(
+                                Some(source),
+                                saved,
+                                mode,
+                                Some(capture),
+                                "Starting…".into(),
+                                &poll_clock,
+                                shared_base_time,
+                            ) {
+                                Ok(tile) => {
+                                    let position = poll_tiles.borrow().len();
+                                    attach_tile_frame(&poll_grid, position, &tile.frame);
+                                    poll_tiles.borrow_mut().push(tile);
+                                    apply_normalized_offsets(&mut poll_tiles.borrow_mut());
+                                    let labels = active_source_labels(&poll_tiles);
+                                    sync_active_source_list(&poll_model, &labels);
+                                    poll_selector.set_selected(position as u32);
+                                    build_active_source_controls(
+                                        &poll_panel,
+                                        &poll_tiles,
+                                        position,
+                                        &poll_recording,
+                                    );
+                                    poll_source_toggle.set_active(true);
+                                    poll_panel.set_sensitive(true);
+                                    poll_overview.set_text("Source added.");
+                                }
+                                Err(error) => {
+                                    poll_overview.set_text(&error);
+                                    file_menu::show_error(&poll_window, &error);
+                                }
+                            }
+                        }
+                        Ok((_source, _saved, _mode, capture)) => {
+                            capture.runtime.stop(&source_label);
+                            poll_overview.set_text("Source startup cancelled.");
+                        }
+                        Err(error) => {
+                            if !error.contains("cancelled") {
+                                file_menu::show_error(&poll_window, &error);
+                            }
+                            poll_overview.set_text(&error);
+                        }
+                    }
+                    let _ = poll_sources;
+                    glib::ControlFlow::Break
+                } else {
+                    glib::ControlFlow::Continue
                 }
-            }
+            });
         });
     }
 
@@ -1052,6 +1268,17 @@ pub fn build_ui(app: &Application) {
                         log::info!("Recording finalized: {files:?}");
                         overview.set_text(&format!("Saved {} source files", files.len()));
                         recording.borrow_mut().take();
+                        for tile in tiles.borrow().iter().filter(|tile| tile.enabled) {
+                            log::info!(
+                                "Source '{}' after recording finalization: runtime_present={}, pipeline_state={:?}, preview_worker_finished={}",
+                                tile.label,
+                                tile.runtime.is_some(),
+                                tile.runtime
+                                    .as_ref()
+                                    .map(|runtime| runtime.pipeline.current_state()),
+                                tile.worker.as_ref().is_some_and(JoinHandle::is_finished)
+                            );
+                        }
                         record_button_action.set_label("Start production recording");
                         take_number.set_value(take_number.value() + 1.0);
                         source_enabled.set_sensitive(true);
@@ -1076,6 +1303,8 @@ pub fn build_ui(app: &Application) {
                 overview.set_text("Add a ready source first.");
                 return;
             }
+            let (date, time) = recording_actions::current_datetime_tokens();
+            let take = take_number.value_as_int().max(1) as u64;
             let recording_sources = tiles
                 .iter()
                 .filter(|tile| tile.enabled)
@@ -1086,8 +1315,23 @@ pub fn build_ui(app: &Application) {
                             tile.label
                         )
                     })?;
+                    let mask_stem = recording_actions::expand_source_mask(
+                        &tile.name_mask,
+                        &tile.label,
+                        take,
+                        &date,
+                        &time,
+                    );
+                    log::info!(
+                        "Recording filename mask for '{}' (key='{}'): {:?} -> {:?}",
+                        tile.label,
+                        tile.key,
+                        tile.name_mask,
+                        mask_stem
+                    );
                     Ok(recording_actions::Source {
                         key: tile.key.clone(),
+                        file_stem: Some(mask_stem),
                         pipeline: runtime.pipeline.clone(),
                         tee: runtime
                             .recording_tee
@@ -1208,6 +1452,9 @@ pub fn build_ui(app: &Application) {
                         pipeline: runtime.pipeline.clone(),
                         tee: runtime.tee.clone(),
                         is_audio: tile.meter.is_some(),
+                        timeline_offset_ms: tile.effective_offset_ms,
+                        source_clock: runtime.pipeline.clock(),
+                        source_base_time: runtime.pipeline.base_time(),
                     })
                 })
                 .collect::<Result<Vec<_>, String>>();
@@ -1218,6 +1465,18 @@ pub fn build_ui(app: &Application) {
                     return;
                 }
             };
+            log::info!(
+                "Grid test inputs: {}",
+                inputs
+                    .iter()
+                    .map(|source| format!(
+                        "{} [{}]",
+                        source.key,
+                        if source.is_audio { "audio" } else { "video" }
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
             match crate::actions::grid_recording::start(
                 &inputs,
                 PathBuf::from(output_path.text().as_str()),
@@ -1322,151 +1581,254 @@ pub fn build_ui(app: &Application) {
             let grid_recording = grid_recording.clone();
             let overview = overview.clone();
             let clock = clock.clone();
+            let operation_status = operation_status.clone();
             move |path| {
                 if recording.borrow().is_some() || grid_recording.borrow().is_some() {
                     return Err("Stop recording before loading a session.".into());
                 }
-                let saved_session = SessionFile::read(&path)?;
-                let discovered = sources::discover_sources();
-                update_available_source_list(&source_model, &sources, discovered.clone());
-
-                for tile in tiles.borrow_mut().drain(..) {
-                    stop_source_tile(tile);
-                }
-                while let Some(child) = grid.first_child() {
-                    grid.remove(&child);
-                }
-
-                let mut restored_tiles = Vec::new();
-                let mut failures = Vec::new();
-                for mut saved in saved_session.sources {
-                    let source = discovered
-                        .iter()
-                        .find(|source| saved.matches(source))
-                        .cloned();
-                    let Some(mut source) = source else {
-                        saved.enabled = false;
-                        restored_tiles.push(create_source_tile(
-                            None,
-                            saved,
-                            None,
-                            None,
-                            "Unavailable · source not found".into(),
-                            &clock,
-                            shared_base_time,
-                        )?);
-                        continue;
-                    };
-                    let mode = selected_camera_mode(&source, &saved);
-                    if saved.enabled {
-                        apply_saved_controls(&source, &saved);
-                        refresh_source_controls(&mut source);
-                        match start_source_capture(
-                            &source,
-                            mode.as_ref(),
-                            &clock,
-                            shared_base_time,
-                            saved.offset_ms,
-                        ) {
-                            Ok(capture) => match create_source_tile(
-                                Some(source.clone()),
-                                saved.clone(),
-                                mode.clone(),
-                                Some(capture),
-                                "Starting…".into(),
-                                &clock,
-                                shared_base_time,
-                            ) {
-                                Ok(tile) => restored_tiles.push(tile),
-                                Err(error) => {
-                                    saved.enabled = false;
-                                    failures.push(format!("{}: {error}", saved.label));
-                                    restored_tiles.push(create_source_tile(
-                                        Some(source),
+                let cancel = Arc::new(AtomicBool::new(false));
+                let worker_cancel = cancel.clone();
+                let worker_clock = clock.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                operation_status.set_text("Loading session sources…");
+                let cancel_button = Button::with_label("Cancel");
+                let progress = gtk4::Box::new(Orientation::Horizontal, 8);
+                let spinner = gtk4::Spinner::new();
+                spinner.start();
+                progress.append(&spinner);
+                progress.append(&Label::new(Some("Discovering and connecting sources…")));
+                progress.append(&cancel_button);
+                let dialog = gtk4::Window::builder()
+                    .title("Loading session")
+                    .transient_for(&window)
+                    .modal(true)
+                    .resizable(false)
+                    .child(&progress)
+                    .build();
+                cancel_button.connect_clicked({
+                    let cancel = cancel.clone();
+                    let dialog = dialog.clone();
+                    move |_| {
+                        cancel.store(true, Ordering::Release);
+                        dialog.close();
+                    }
+                });
+                dialog.present();
+                std::thread::spawn(move || {
+                    let result: Result<_, String> = (|| {
+                        let saved_session = SessionFile::read(&path)?;
+                        let discovered = sources::discover_sources();
+                        let minimum_offset = saved_session
+                            .sources
+                            .iter()
+                            .filter(|saved| saved.enabled)
+                            .map(|saved| saved.offset_ms)
+                            .min()
+                            .unwrap_or(0);
+                        let mut restored = Vec::new();
+                        for saved in saved_session.sources {
+                            if worker_cancel.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let effective_offset = if saved.enabled {
+                                crate::session::effective_offset_ms(saved.offset_ms, minimum_offset)
+                            } else {
+                                0
+                            };
+                            let source = discovered
+                                .iter()
+                                .find(|source| saved.matches(source))
+                                .cloned();
+                            let Some(mut source) = source else {
+                                restored.push((
+                                    saved,
+                                    None,
+                                    None,
+                                    None,
+                                    Some("Unavailable · source not found".to_string()),
+                                ));
+                                continue;
+                            };
+                            let mode = selected_camera_mode(&source, &saved);
+                            if saved.enabled {
+                                apply_saved_controls(&source, &saved);
+                                refresh_source_controls(&mut source);
+                                match start_source_capture(
+                                    &source,
+                                    mode.as_ref(),
+                                    &worker_clock,
+                                    shared_base_time,
+                                    effective_offset,
+                                ) {
+                                    Ok(capture) => restored.push((
                                         saved,
+                                        Some(source),
+                                        mode,
+                                        Some(capture),
+                                        None,
+                                    )),
+                                    Err(error) => restored.push((
+                                        saved,
+                                        Some(source),
                                         mode,
                                         None,
-                                        format!("Disabled · {error}"),
-                                        &clock,
-                                        shared_base_time,
-                                    )?);
+                                        Some(format!("Disabled · {error}")),
+                                    )),
                                 }
-                            },
-                            Err(error) => {
-                                saved.enabled = false;
-                                failures.push(format!("{}: {error}", saved.label));
-                                restored_tiles.push(create_source_tile(
-                                    Some(source),
+                            } else {
+                                restored.push((
                                     saved,
+                                    Some(source),
                                     mode,
                                     None,
-                                    format!("Disabled · {error}"),
-                                    &clock,
-                                    shared_base_time,
-                                )?);
+                                    Some("Source disabled".into()),
+                                ));
                             }
                         }
-                    } else {
-                        restored_tiles.push(create_source_tile(
-                            Some(source),
-                            saved,
-                            mode,
-                            None,
-                            "Source disabled".into(),
-                            &clock,
-                            shared_base_time,
-                        )?);
-                    }
-                }
-
-                let labels = restored_tiles
-                    .iter()
-                    .map(|tile| tile.label.clone())
-                    .collect::<Vec<_>>();
-                *tiles.borrow_mut() = restored_tiles;
-                for index in 0..tiles.borrow().len() {
-                    apply_saved_phone_controls(&tiles, index);
-                }
-                update_monitor_layout(
-                    &grid,
-                    &tiles.borrow(),
-                    monitor_selector.selected(),
-                    active_source_selector.selected() as usize,
-                );
-                sync_active_source_list(&active_source_model, &labels);
-                if labels.is_empty() {
-                    source_enabled.set_active(false);
-                    control_panel.set_sensitive(false);
-                    while let Some(child) = control_panel.first_child() {
-                        control_panel.remove(&child);
-                    }
-                } else {
-                    active_source_selector.set_selected(0);
-                    let enabled = tiles.borrow()[0].enabled;
-                    source_enabled.set_active(enabled);
-                    control_panel.set_sensitive(enabled);
-                    build_active_source_controls(&control_panel, &tiles, 0, &recording);
-                }
-                grid.show();
-                let summary = format!(
-                    "Loaded {} source(s) from session version {}.",
-                    labels.len(),
-                    saved_session.version
-                );
-                overview.set_text(&if failures.is_empty() {
-                    summary
-                } else {
-                    format!("{summary} Some sources could not be started and are disabled.")
+                        if worker_cancel.load(Ordering::Acquire) {
+                            for (_, _, _, capture, _) in restored {
+                                if let Some(capture) = capture {
+                                    capture.runtime.stop("cancelled session load");
+                                }
+                            }
+                            return Err("Session load cancelled".into());
+                        }
+                        Ok((saved_session.version, discovered, restored))
+                    })();
+                    let _ = tx.send(result);
                 });
-                if !failures.is_empty() {
-                    file_menu::show_error(
-                        &window,
-                        &format!(
-                            "Some session sources could not be started:\n{}",
-                            failures.join("\n")
-                        ),
-                    );
-                }
+                let poll_window = window.clone();
+                let poll_clock = clock.clone();
+                let poll_tiles = tiles.clone();
+                let poll_grid = grid.clone();
+                let poll_sources = sources.clone();
+                let poll_source_model = source_model.clone();
+                let poll_active_model = active_source_model.clone();
+                let poll_active_selector = active_source_selector.clone();
+                let poll_source_enabled = source_enabled.clone();
+                let poll_panel = control_panel.clone();
+                let poll_monitor = monitor_selector.clone();
+                let poll_recording = recording.clone();
+                let poll_overview = overview.clone();
+                let poll_status = operation_status.clone();
+                let poll_cancel = cancel.clone();
+                glib::timeout_add_local(Duration::from_millis(50), move || {
+                    if let Ok(result) = rx.try_recv() {
+                        dialog.close();
+                        poll_status.set_text("");
+                        match result {
+                            Ok((version, discovered, restored))
+                                if !poll_cancel.load(Ordering::Acquire) =>
+                            {
+                                update_available_source_list(
+                                    &poll_source_model,
+                                    &poll_sources,
+                                    discovered,
+                                );
+                                for tile in poll_tiles.borrow_mut().drain(..) {
+                                    stop_source_tile(tile);
+                                }
+                                while let Some(child) = poll_grid.first_child() {
+                                    poll_grid.remove(&child);
+                                }
+                                let mut failures = Vec::new();
+                                let mut new_tiles = Vec::new();
+                                for (mut saved, source, mode, capture, status) in restored {
+                                    if let Some(status) = &status {
+                                        if status.starts_with("Disabled · ") {
+                                            saved.enabled = false;
+                                            failures.push(format!("{}: {status}", saved.label));
+                                        }
+                                    }
+                                    let tile = match create_source_tile(
+                                        source,
+                                        saved,
+                                        mode,
+                                        capture,
+                                        status.unwrap_or_else(|| "Starting…".into()),
+                                        &poll_clock,
+                                        shared_base_time,
+                                    ) {
+                                        Ok(tile) => tile,
+                                        Err(error) => {
+                                            failures.push(error);
+                                            continue;
+                                        }
+                                    };
+                                    new_tiles.push(tile);
+                                }
+                                let labels = new_tiles
+                                    .iter()
+                                    .map(|tile| tile.label.clone())
+                                    .collect::<Vec<_>>();
+                                *poll_tiles.borrow_mut() = new_tiles;
+                                apply_normalized_offsets(&mut poll_tiles.borrow_mut());
+                                for index in 0..poll_tiles.borrow().len() {
+                                    apply_saved_phone_controls(&poll_tiles, index);
+                                }
+                                update_monitor_layout(
+                                    &poll_grid,
+                                    &poll_tiles.borrow(),
+                                    poll_monitor.selected(),
+                                    poll_active_selector.selected() as usize,
+                                );
+                                sync_active_source_list(&poll_active_model, &labels);
+                                if labels.is_empty() {
+                                    poll_source_enabled.set_active(false);
+                                    poll_panel.set_sensitive(false);
+                                } else {
+                                    poll_active_selector.set_selected(0);
+                                    let enabled = poll_tiles.borrow()[0].enabled;
+                                    poll_source_enabled.set_active(enabled);
+                                    build_active_source_controls(
+                                        &poll_panel,
+                                        &poll_tiles,
+                                        0,
+                                        &poll_recording,
+                                    );
+                                    poll_panel.set_sensitive(enabled);
+                                }
+                                let summary = format!(
+                                    "Loaded {} source(s) from session version {version}.",
+                                    labels.len()
+                                );
+                                poll_overview.set_text(&if failures.is_empty() {
+                                    summary
+                                } else {
+                                    format!("{summary} Some sources are offline.")
+                                });
+                                if !failures.is_empty() {
+                                    file_menu::show_error(
+                                        &poll_window,
+                                        &format!(
+                                            "Some session sources are offline:\n{}",
+                                            failures.join("\n")
+                                        ),
+                                    );
+                                }
+                            }
+                            Ok((_version, _discovered, restored)) => {
+                                for (_, _, _, capture, _) in restored {
+                                    if let Some(capture) = capture {
+                                        capture.runtime.stop("cancelled session load");
+                                    }
+                                }
+                                poll_overview.set_text(
+                                    "Session load cancelled; existing source tiles were kept.",
+                                );
+                            }
+                            Err(error) => {
+                                poll_overview.set_text(&error);
+                                if !error.contains("cancelled") {
+                                    file_menu::show_error(&poll_window, &error);
+                                }
+                            }
+                        }
+                        glib::ControlFlow::Break
+                    } else {
+                        glib::ControlFlow::Continue
+                    }
+                });
                 Ok(())
             }
         }),
@@ -1506,6 +1868,12 @@ fn create_source_tile(
         .as_ref()
         .map(|capture| capture.phonecam_controls.clone())
         .unwrap_or_default();
+    let name_mask = saved
+        .extra
+        .get("name_mask")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("$source_$datetime_$take")
+        .to_string();
     let (runtime, worker, enabled) = if let Some(capture) = capture {
         let worker = match start_preview_worker(
             &key,
@@ -1581,6 +1949,7 @@ fn create_source_tile(
         runtime,
         worker,
         phonecam_controls,
+        name_mask,
         latest,
         clock: clock.clone(),
         shared_base_time,
@@ -1633,11 +2002,15 @@ fn apply_saved_controls(source: &SourceKind, saved: &SavedSource) {
     };
     let available = controls
         .iter()
-        .map(|control| control.id.as_str())
-        .collect::<std::collections::HashSet<_>>();
+        .map(|control| (control.id.as_str(), (control.inactive, control.read_only)))
+        .collect::<std::collections::HashMap<_, _>>();
     for (id, value) in ordered_saved_controls(&saved.controls) {
-        if available.contains(id) {
-            sources::v4l2::set_control(path, id, value);
+        if let Some((inactive, read_only)) = available.get(id)
+            && !inactive
+            && !read_only
+            && let Err(error) = sources::v4l2::set_control(path, id, value)
+        {
+            log::warn!("Could not restore V4L2 control '{id}' on '{path}': {error}");
         }
     }
 }
@@ -1668,9 +2041,6 @@ fn apply_saved_phone_controls(tiles: &Rc<RefCell<Vec<SourceTile>>>, index: usize
         .phone_controls
         .get("awb")
         .is_some_and(|value| value == "off");
-    if tile.saved.phone_controls.contains_key("reset") {
-        sources::phonecam::send_control(runtime, "reset");
-    }
     if let Some(mode) = tile.saved.phone_controls.get("auto_exposure") {
         if mode == "manual" {
             sources::phonecam::send_control(runtime, "auto_exposure manual");
@@ -1849,9 +2219,6 @@ fn build_active_source_controls(
                 tile.saved
                     .phone_controls
                     .insert(key.to_string(), value.to_string());
-                if matches!(key, "wb_temp" | "wb_tint") {
-                    tile.saved.phone_controls.insert("awb".into(), "off".into());
-                }
                 if key == "auto_exposure" && value != "manual" {
                     tile.saved.phone_controls.remove("iso");
                     tile.saved.phone_controls.remove("exposure");
@@ -1863,9 +2230,8 @@ fn build_active_source_controls(
                     tile.saved.phone_controls.remove("wb_temp");
                     tile.saved.phone_controls.remove("wb_tint");
                 }
-                if key == "auto_exposure" && value != "manual" {
-                    tile.saved.phone_controls.remove("iso");
-                    tile.saved.phone_controls.remove("exposure");
+                if matches!(key, "wb_temp" | "wb_tint") {
+                    tile.saved.phone_controls.insert("awb".into(), "off".into());
                 }
             }
             let runtime = tile
@@ -2012,6 +2378,9 @@ fn restart_tile_for_mode(
         tile.shared_base_time,
     ) {
         Ok(capture) => {
+            if let SourceKind::Camera { .. } = &source {
+                apply_saved_controls(&source, &tile.saved);
+            }
             tile.active_mode = Some(mode.clone());
             tile.saved.camera_mode = Some(mode.clone());
             capture
@@ -2029,6 +2398,9 @@ fn restart_tile_for_mode(
                 tile.shared_base_time,
             ) {
                 Ok(capture) => {
+                    if let SourceKind::Camera { .. } = &source {
+                        apply_saved_controls(&source, &tile.saved);
+                    }
                     tile.active_mode = Some(previous_mode.clone());
                     tile.saved.camera_mode = Some(previous_mode.clone());
                     attach_capture_to_tile(
@@ -2123,12 +2495,22 @@ fn start_preview_worker(
     let worker_stop = stop;
     let worker_pipeline = pipeline;
     let worker_label = label.to_string();
+    let worker_key = key.to_string();
     thread::Builder::new()
-        .name(format!("source-{}", key.replace([':', '/'], "-")))
+        .name(format!("source-{}", worker_key.replace([':', '/'], "-")))
         .spawn(move || {
+            log::info!(
+                "Preview worker started for '{}' (key='{}', audio={}, pipeline state={:?}, sink='{}')",
+                worker_label,
+                worker_key,
+                is_audio,
+                worker_pipeline.current_state(),
+                sink.name()
+            );
             let mut last_frame = std::time::Instant::now();
             let mut fps_window_start = std::time::Instant::now();
             let mut fps_window_frames = 0_u32;
+            let mut total_samples = 0_u64;
             let mut preview_fps = 0.0_f64;
             let mut last_fps_log = std::time::Instant::now();
             let mut logged_first_sample = false;
@@ -2136,6 +2518,7 @@ fn start_preview_worker(
                 if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
                     let now = std::time::Instant::now();
                     last_frame = now;
+                    total_samples += 1;
                     fps_window_frames += 1;
                     let fps_window_elapsed = now.duration_since(fps_window_start);
                     if fps_window_elapsed >= Duration::from_secs(1) {
@@ -2205,32 +2588,76 @@ fn start_preview_worker(
                         );
                     }
                 } else {
-                    if let Some(error) = worker_pipeline
-                        .bus()
-                        .and_then(|bus| bus.pop_filtered(&[gst::MessageType::Error]))
-                    {
-                        let detail = match error.view() {
-                            MessageView::Error(err) => {
+                    let mut source_ended = false;
+                    while let Some(message) = worker_pipeline.bus().and_then(|bus| {
+                        bus.pop_filtered(&[
+                            gst::MessageType::Error,
+                            gst::MessageType::Eos,
+                            gst::MessageType::Warning,
+                        ])
+                    }) {
+                        let source_element = message
+                            .src()
+                            .map(|source| source.path_string().to_string())
+                            .unwrap_or_else(|| "<unknown element>".into());
+                        match message.view() {
+                            MessageView::Error(error) => {
+                                let detail = format!("{source_element}: {}", error.error());
                                 log::error!(
-                                    "GStreamer error from '{}': {} ({:?})",
+                                    "GStreamer error from '{}' at '{}': {} ({:?}); samples={}, pipeline state={:?}",
                                     worker_label,
-                                    err.error(),
-                                    err.debug()
+                                    source_element,
+                                    error.error(),
+                                    error.debug(),
+                                    total_samples,
+                                    worker_pipeline.current_state()
                                 );
-                                err.error().to_string()
+                                set_update(
+                                    &worker_latest,
+                                    SourceUpdate {
+                                        frame: None,
+                                        pts_ns: None,
+                                        running_time_ns: None,
+                                        level: None,
+                                        status: format!("Error · {detail}"),
+                                    },
+                                );
+                                source_ended = true;
+                                break;
                             }
-                            _ => "Source stopped unexpectedly".into(),
-                        };
-                        set_update(
-                            &worker_latest,
-                            SourceUpdate {
-                                frame: None,
-                                pts_ns: None,
-                                running_time_ns: None,
-                                level: None,
-                                status: format!("Error · {detail}"),
-                            },
-                        );
+                            MessageView::Eos(_) => {
+                                let detail = format!("Unexpected EOS from {source_element}");
+                                log::error!(
+                                    "GStreamer EOS for '{}' from '{}'; samples={}, pipeline state={:?}",
+                                    worker_label,
+                                    source_element,
+                                    total_samples,
+                                    worker_pipeline.current_state()
+                                );
+                                set_update(
+                                    &worker_latest,
+                                    SourceUpdate {
+                                        frame: None,
+                                        pts_ns: None,
+                                        running_time_ns: None,
+                                        level: None,
+                                        status: format!("Error · {detail}"),
+                                    },
+                                );
+                                source_ended = true;
+                                break;
+                            }
+                            MessageView::Warning(warning) => log::warn!(
+                                "GStreamer warning from '{}' at '{}': {} ({:?})",
+                                worker_label,
+                                source_element,
+                                warning.error(),
+                                warning.debug()
+                            ),
+                            _ => {}
+                        }
+                    }
+                    if source_ended {
                         break;
                     }
                     if last_frame.elapsed() > Duration::from_secs(5) {
@@ -2253,7 +2680,12 @@ fn start_preview_worker(
                     }
                 }
             }
-            log::debug!("Preview worker for '{worker_label}' stopped");
+            log::info!(
+                "Preview worker for '{}' stopped (samples={}, pipeline state={:?})",
+                worker_label,
+                total_samples,
+                worker_pipeline.current_state()
+            );
         })
         .map_err(|error| error.to_string())
 }
@@ -2275,17 +2707,21 @@ fn active_source_labels(tiles: &Rc<RefCell<Vec<SourceTile>>>) -> Vec<String> {
 fn snapshot_source(tile: &SourceTile) -> SavedSource {
     let mut saved = tile.saved.clone();
     saved.enabled = tile.enabled;
+    saved.extra.insert(
+        "name_mask".into(),
+        serde_json::Value::String(tile.name_mask.clone()),
+    );
     if let Some(mode) = &tile.active_mode {
         saved.camera_mode = Some(mode.clone());
     }
     // The live device is authoritative only while capture is active. Once
     // stopped, probing may return driver defaults and overwrite the values
     // captured when the source was disabled.
-    if let Some(SourceKind::Camera { path, .. }) = &tile.kind {
+    if tile.enabled
+        && let Some(SourceKind::Camera { path, .. }) = &tile.kind
+    {
         for control in sources::v4l2::probe_controls(path) {
-            if tile.enabled || !saved.controls.contains_key(&control.id) {
-                saved.controls.insert(control.id, control.value);
-            }
+            saved.controls.insert(control.id, control.value);
         }
     }
     saved

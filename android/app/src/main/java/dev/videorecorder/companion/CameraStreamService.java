@@ -727,7 +727,7 @@ public final class CameraStreamService extends Service {
         request.set(CaptureRequest.COLOR_CORRECTION_MODE,
                 CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX);
         request.set(CaptureRequest.COLOR_CORRECTION_GAINS,
-                new RggbChannelVector(gains[0], gains[1], gains[1], gains[2]));
+            new RggbChannelVector(gains[0], gains[1], gains[1], gains[2]));
     }
 
     private static float[] whiteBalanceGains(int temperatureKelvin, int tint) {

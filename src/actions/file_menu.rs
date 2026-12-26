@@ -33,6 +33,12 @@ pub fn install(
             );
             chooser.set_current_name("session.vr-session");
             add_session_filter(&chooser);
+            if let Some(folder) = crate::preferences::last_directory("session-save") {
+                let folder = gio::File::for_path(folder);
+                if let Err(error) = chooser.set_current_folder(Some(&folder)) {
+                    log::warn!("Could not show saved session folder: {error}");
+                }
+            }
             chooser.connect_response({
                 let window = window.clone();
                 let save_session = save_session.clone();
@@ -67,10 +73,6 @@ pub fn install(
                 Some("Load"),
                 Some("Cancel"),
             );
-            if let Some(folder) = crate::preferences::last_directory("session-load") {
-                let folder = gio::File::for_path(folder);
-                let _ = chooser.set_current_folder(Some(&folder));
-            }
             chooser.connect_response({
                 let window = window.clone();
                 let load_session = load_session.clone();
@@ -91,7 +93,9 @@ pub fn install(
             add_session_filter(&chooser);
             if let Some(folder) = crate::preferences::last_directory("session-load") {
                 let folder = gio::File::for_path(folder);
-                let _ = chooser.set_current_folder(Some(&folder));
+                if let Err(error) = chooser.set_current_folder(Some(&folder)) {
+                    log::warn!("Could not show saved session load folder: {error}");
+                }
             }
             chooser.show();
         }

@@ -215,7 +215,9 @@ pub fn build_source_controls_with_sender(
                     widget.connect_toggled(move |widget| {
                         let value = i32::from(widget.is_active());
                         log::debug!("Toggled V4L2 boolean control '{control_name}' to {value}");
-                        v4l2::set_control(&control_path, &id, value.into());
+                        if let Err(error) = v4l2::set_control(&control_path, &id, value.into()) {
+                            log::warn!("Could not apply V4L2 control '{}': {error}", id);
+                        }
                         if let Some(save) = &save_control {
                             save(&id, value.into());
                         }
@@ -237,7 +239,13 @@ pub fn build_source_controls_with_sender(
                         reset.connect_clicked(move |_| {
                             let default = default != 0;
                             if widget.is_active() == default {
-                                v4l2::set_control(&path, &control_id, i64::from(default));
+                                if let Err(error) =
+                                    v4l2::set_control(&path, &control_id, i64::from(default))
+                                {
+                                    log::warn!(
+                                        "Could not reset V4L2 control '{control_id}': {error}"
+                                    );
+                                }
                             } else {
                                 widget.set_active(default);
                             }
@@ -271,8 +279,11 @@ pub fn build_source_controls_with_sender(
                     widget.connect_selected_notify(move |widget| {
                         if let Some(value) = values.get(widget.selected() as usize) {
                             log::debug!("Changed V4L2 menu control '{control_id}' to {value}");
-                            v4l2::set_control(&control_path, &control_id, *value);
-                            if let Some(save) = &save_control {
+                            if let Err(error) =
+                                v4l2::set_control(&control_path, &control_id, *value)
+                            {
+                                log::warn!("Could not apply V4L2 control '{control_id}': {error}");
+                            } else if let Some(save) = &save_control {
                                 save(&control_id, *value);
                             }
                         }
@@ -298,12 +309,22 @@ pub fn build_source_controls_with_sender(
                         reset.connect_clicked(move |_| {
                             if let Some(index) = default_index {
                                 if reset_widget.selected() == index as u32 {
-                                    v4l2::set_control(&path, &control_id, default);
+                                    if let Err(error) =
+                                        v4l2::set_control(&path, &control_id, default)
+                                    {
+                                        log::warn!(
+                                            "Could not reset V4L2 control '{control_id}': {error}"
+                                        );
+                                    }
                                 } else {
                                     reset_widget.set_selected(index as u32);
                                 }
                             } else {
-                                v4l2::set_control(&path, &control_id, default);
+                                if let Err(error) = v4l2::set_control(&path, &control_id, default) {
+                                    log::warn!(
+                                        "Could not reset V4L2 control '{control_id}': {error}"
+                                    );
+                                }
                             }
                         });
                         row.append(&widget);
@@ -338,8 +359,9 @@ pub fn build_source_controls_with_sender(
                     widget.connect_value_changed(move |widget| {
                         let value = quantize_control_value(widget.value(), minimum, maximum, step);
                         log::debug!("Changed V4L2 numeric control '{control_id}' to {value}");
-                        v4l2::set_control(&control_path, &control_id, value);
-                        if let Some(save) = &save_control {
+                        if let Err(error) = v4l2::set_control(&control_path, &control_id, value) {
+                            log::warn!("Could not apply V4L2 control '{control_id}': {error}");
+                        } else if let Some(save) = &save_control {
                             save(&control_id, value);
                         }
                     });
@@ -359,7 +381,11 @@ pub fn build_source_controls_with_sender(
                             let default =
                                 quantize_control_value(default as f64, minimum, maximum, step);
                             if widget.value() == default as f64 {
-                                v4l2::set_control(&path, &control_id, default);
+                                if let Err(error) = v4l2::set_control(&path, &control_id, default) {
+                                    log::warn!(
+                                        "Could not reset V4L2 control '{control_id}': {error}"
+                                    );
+                                }
                             } else {
                                 widget.set_value(default as f64);
                             }
@@ -1035,7 +1061,9 @@ fn connect_automatic_dependency(
                     slider_value
                 };
                 if slider.value() == value as f64 {
-                    v4l2::set_control(&config.path, &config.id, value);
+                    if let Err(error) = v4l2::set_control(&config.path, &config.id, value) {
+                        log::warn!("Could not apply V4L2 control '{}': {error}", config.id);
+                    }
                 } else {
                     slider.set_value(value as f64);
                 }

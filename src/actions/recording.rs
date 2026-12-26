@@ -17,6 +17,7 @@ use gstreamer::prelude::*;
 
 pub struct Source {
     pub key: String,
+    pub file_stem: Option<String>,
     pub pipeline: gst::Pipeline,
     pub tee: gst::Element,
     pub is_audio: bool,
@@ -54,6 +55,8 @@ struct NativeRecordingFile {
     timecode_range: Arc<Mutex<crate::sources::gstreamer::TimecodeRange>>,
     /// Drift probe on the preview stream (same phone clock as the native file).
     drift_probe: Option<(gst::Pad, gst::PadProbeId)>,
+    /// Take duration, paired with `session_start` on the shared host clock.
+    session_end: std::time::Instant,
 }
 
 struct RecordingBranch {
@@ -62,6 +65,7 @@ struct RecordingBranch {
     bin: gst::Bin,
     tee: gst::Element,
     tee_pad: gst::Pad,
+    tee_pad_detached: bool,
     eos: Receiver<()>,
     eos_sent: bool,
     eos_received: bool,
@@ -137,6 +141,7 @@ impl Session {
             .position(|recording| recording.source_key == source_key)
         {
             let mut native = self.native_recordings.remove(index);
+            native.session_end = std::time::Instant::now();
             let finish_result = native.recording.finish();
             self.finalize_native_timecode(&mut native);
             if let Err(finalize_error) = finish_result {
@@ -210,6 +215,15 @@ impl Session {
                 .duration_since(capture_start)
                 .as_nanos() as i128)
         };
+        let take_end_ns = native
+            .session_end
+            .saturating_duration_since(native.session_start)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        let target_duration_ns = i128::from(take_end_ns)
+            .saturating_sub(capture_after_start_ns)
+            .max(0)
+            .min(u64::MAX as i128) as u64;
         let start_frame = crate::sources::gstreamer::native_start_frame(
             capture_after_start_ns,
             native.timeline_offset_ms,
@@ -227,7 +241,7 @@ impl Session {
             })
             .unwrap_or_default();
         log::info!(
-            "Native scrcpy '{}' first frame at +{:.3}s after take start ({}), offset {} ms, start frame {start_frame}, phone clock drift {:?} ppm",
+            "Native scrcpy '{}' first frame at +{:.3}s after take start ({}), offset {} ms, start frame {start_frame}, target MOV duration {:.3}s, phone clock drift {:?} ppm",
             native.source_key,
             capture_after_start_ns as f64 / 1e9,
             if observed {
@@ -236,6 +250,7 @@ impl Session {
                 "process launch fallback"
             },
             native.timeline_offset_ms,
+            target_duration_ns as f64 / 1e9,
             drift_ppm
         );
         let source = native.recording.path().to_path_buf();
@@ -256,6 +271,7 @@ impl Session {
                 &timecoded,
                 start_frame,
                 scale,
+                Some(target_duration_ns),
             )
         };
         let Some(file) = self
@@ -281,9 +297,10 @@ impl Session {
         match remux {
             Ok(result) => {
                 log::info!(
-                    "Wrote timecoded native MOV '{}' ({} frames)",
+                    "Wrote timecoded native MOV '{}' ({} frames, duration {:.3}s)",
                     timecoded.display(),
-                    result.frames
+                    result.frames,
+                    result.duration_ns as f64 / 1e9
                 );
                 file.timecode_start =
                     Some(format_smpte(result.start_frame, gst::Fraction::new(30, 1)));
@@ -356,6 +373,68 @@ fn timestamp_name() -> String {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos()
+    )
+}
+
+pub fn expand_source_mask(mask: &str, source: &str, take: u64, date: &str, time: &str) -> String {
+    let datetime = format!("{date}_{time}");
+    let mut expanded = mask
+        .replace("$datetime", &datetime)
+        .replace("$date", date)
+        .replace("$time", time)
+        .replace("$take", &take.to_string())
+        .replace("$source", &safe_name(source));
+    expanded = expanded.trim_matches('/').to_string();
+    if expanded.is_empty() {
+        safe_name(source)
+    } else {
+        expanded
+    }
+}
+
+fn safe_mask_path(mask: &str) -> PathBuf {
+    let mut path = PathBuf::new();
+    for component in mask.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            continue;
+        }
+        path.push(safe_name(component));
+    }
+    if path.as_os_str().is_empty() {
+        PathBuf::from("source")
+    } else {
+        path
+    }
+}
+
+fn masked_output_path(directory: &Path, stem: &Path, suffix: &str) -> PathBuf {
+    let file_name = stem
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("source");
+    let parent = stem.parent().unwrap_or_else(|| Path::new(""));
+    directory.join(parent).join(format!("{file_name}.{suffix}"))
+}
+
+pub fn current_datetime_tokens() -> (String, String) {
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    let mut value = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    let value = unsafe { libc::gmtime_r(&now, value.as_mut_ptr()) };
+    if value.is_null() {
+        return ("1970-01-01".into(), "00_00_00".into());
+    }
+    let value = unsafe { value.read() };
+    (
+        format!(
+            "{:04}-{:02}-{:02}",
+            value.tm_year + 1900,
+            value.tm_mon + 1,
+            value.tm_mday
+        ),
+        format!(
+            "{:02}_{:02}_{:02}",
+            value.tm_hour, value.tm_min, value.tm_sec
+        ),
     )
 }
 
@@ -481,6 +560,15 @@ fn attach_recording_branch(
         log::error!("Could not synchronize recording branch state: {error}");
         error.to_string()
     })?;
+    log::info!(
+        "Recording branch attached for '{}' (tee='{}', pad='{}', peer='{}', caps={:?}, pipeline state={:?})",
+        source_key,
+        tee.name(),
+        src.name(),
+        bin_sink.name(),
+        tee.static_pad("sink").and_then(|pad| pad.current_caps()),
+        pipeline.current_state()
+    );
     let sink = branch
         .by_name("record_sink")
         .ok_or_else(|| "Recording branch has no record_sink element".to_string())?;
@@ -503,48 +591,114 @@ fn attach_recording_branch(
         bin: branch,
         tee: tee.clone(),
         tee_pad: src,
+        tee_pad_detached: false,
         eos: eos_rx,
         eos_sent: false,
         eos_received: false,
     })
 }
 
-fn remove_recording_branch(branch: RecordingBranch) {
-    let (idle_tx, idle_rx) = mpsc::channel();
-    let idle_probe = branch
-        .tee_pad
-        .add_probe(gst::PadProbeType::IDLE, move |_, _| {
-            let _ = idle_tx.send(());
-            gst::PadProbeReturn::Ok
-        });
-    if idle_probe.is_some() && idle_rx.recv_timeout(Duration::from_secs(3)).is_err() {
-        log::warn!(
-            "Timed out waiting for recording tee pad {} to become idle",
-            branch.tee_pad.name()
-        );
+fn remove_recording_branch(mut branch: RecordingBranch) -> Result<(), (RecordingBranch, String)> {
+    let source_key = branch.source_key.clone();
+    let pad_name = branch.tee_pad.name();
+    log::info!(
+        "Detaching recording branch for '{}' (pad='{}', source pipeline state={:?})",
+        source_key,
+        pad_name,
+        branch.pipeline.current_state()
+    );
+    if !branch.tee_pad_detached {
+        let Some(idle_probe) = branch
+            .tee_pad
+            .add_probe(gst::PadProbeType::IDLE, |_, _| gst::PadProbeReturn::Ok)
+        else {
+            return Err((
+                branch,
+                format!(
+                    "Could not block recording tee pad '{pad_name}' for '{source_key}' before teardown; branch remains attached"
+                ),
+            ));
+        };
+        if branch.tee_pad.is_linked()
+            && let Some(sink_pad) = branch.bin.static_pad("sink")
+            && let Err(error) = branch.tee_pad.unlink(&sink_pad)
+        {
+            branch.tee_pad.remove_probe(idle_probe);
+            return Err((
+                branch,
+                format!("Could not unlink recording tee pad '{pad_name}': {error:?}"),
+            ));
+        }
+        branch.tee.release_request_pad(&branch.tee_pad);
+        branch.tee_pad.remove_probe(idle_probe);
+        branch.tee_pad_detached = true;
     }
     if let Err(error) = branch.bin.set_state(gst::State::Null) {
-        log::warn!("Could not stop recording branch: {error}");
+        return Err((
+            branch,
+            format!("Could not stop detached recording branch: {error}"),
+        ));
     }
+    let _ = branch.bin.state(gst::ClockTime::from_seconds(5));
+    if branch.bin.current_state() != gst::State::Null {
+        if let Err(error) = branch.bin.set_state(gst::State::Null) {
+            return Err((
+                branch,
+                format!("Could not finish stopping detached recording branch: {error}"),
+            ));
+        }
+    }
+    let (state_result, state, pending) = branch.bin.state(gst::ClockTime::from_seconds(10));
+    if state_result.is_err() || state != gst::State::Null {
+        return Err((
+            branch,
+            format!(
+                "Detached recording branch did not reach NULL (state {state:?}, pending {pending:?})"
+            ),
+        ));
+    }
+    log::info!(
+        "Recording branch detached for '{}' (pad='{}'); source pipeline remains {:?}",
+        source_key,
+        pad_name,
+        branch.pipeline.current_state()
+    );
+    if let Err(error) = branch.pipeline.remove(&branch.bin) {
+        log::warn!("Could not remove recording branch from pipeline: {error}");
+    }
+    Ok(())
+}
+
+fn detach_recording_tee_pad(branch: &mut RecordingBranch) -> Result<(), String> {
+    if branch.tee_pad_detached {
+        return Ok(());
+    }
+    let pad_name = branch.tee_pad.name();
+    let idle_probe = branch
+        .tee_pad
+        .add_probe(gst::PadProbeType::IDLE, |_, _| gst::PadProbeReturn::Ok)
+        .ok_or_else(|| format!("Could not block recording tee pad '{pad_name}'"))?;
     if branch.tee_pad.is_linked()
         && let Some(sink_pad) = branch.bin.static_pad("sink")
         && let Err(error) = branch.tee_pad.unlink(&sink_pad)
     {
-        log::warn!("Could not unlink recording branch from tee: {error:?}");
+        branch.tee_pad.remove_probe(idle_probe);
+        return Err(format!(
+            "Could not unlink recording tee pad '{pad_name}': {error:?}"
+        ));
     }
     branch.tee.release_request_pad(&branch.tee_pad);
-    if let Some(probe) = idle_probe {
-        branch.tee_pad.remove_probe(probe);
-    }
-    if let Err(error) = branch.pipeline.remove(&branch.bin) {
-        log::warn!("Could not remove recording branch from pipeline: {error}");
-    }
+    branch.tee_pad.remove_probe(idle_probe);
+    branch.tee_pad_detached = true;
+    Ok(())
 }
 
 fn finish_branch(mut branch: RecordingBranch, timeout: Duration) -> Result<(), String> {
     let mut failure = None;
     if !branch.eos_sent {
-        if branch.tee_pad.push_event(gst::event::Eos::new()) {
+        if let Err(error) = detach_recording_tee_pad(&mut branch) {
+            failure = Some(error);
+        } else if branch.bin.send_event(gst::event::Eos::new()) {
             log::debug!("EOS queued for recording branch {}", branch.tee_pad.name());
             branch.eos_sent = true;
         } else {
@@ -570,7 +724,11 @@ fn finish_branch(mut branch: RecordingBranch, timeout: Duration) -> Result<(), S
             ));
         }
     }
-    remove_recording_branch(branch);
+    if let Err((branch, error)) = remove_recording_branch(branch) {
+        let combined = failure.map_or(error.clone(), |failure| format!("{failure}; {error}"));
+        std::mem::forget(branch);
+        return Err(combined);
+    }
     failure.map_or(Ok(()), Err)
 }
 
@@ -582,7 +740,9 @@ fn finish_branches(branches: &mut Vec<RecordingBranch>) -> Vec<(String, String)>
     let mut failures = Vec::new();
     for branch in branches.iter_mut() {
         if !branch.eos_sent {
-            if branch.tee_pad.push_event(gst::event::Eos::new()) {
+            if let Err(error) = detach_recording_tee_pad(branch) {
+                failures.push((branch.source_key.clone(), error));
+            } else if branch.bin.send_event(gst::event::Eos::new()) {
                 branch.eos_sent = true;
                 log::debug!(
                     "EOS queued for {} ({})",
@@ -598,6 +758,7 @@ fn finish_branches(branches: &mut Vec<RecordingBranch>) -> Vec<(String, String)>
         }
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut retained = Vec::new();
     for branch in branches.drain(..) {
         let key = branch.source_key.clone();
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -609,13 +770,20 @@ fn finish_branches(branches: &mut Vec<RecordingBranch>) -> Vec<(String, String)>
                 branch.tee_pad.name()
             ))
         };
-        remove_recording_branch(branch);
+        let removal = remove_recording_branch(branch);
+        if let Err((branch, error)) = removal {
+            retained.push(branch);
+            if !failures.iter().any(|(failed_key, _)| failed_key == &key) {
+                failures.push((key.clone(), error));
+            }
+        }
         if let Err(error) = result
             && !failures.iter().any(|(failed_key, _)| failed_key == &key)
         {
             failures.push((key, error));
         }
     }
+    *branches = retained;
     failures
 }
 
@@ -733,22 +901,57 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
     let mut native_recordings: Vec<NativeRecordingFile> = Vec::new();
     let mut manifest_timecode_ranges = Vec::new();
     let mut files = Vec::new();
-    for (index, source) in sources.iter().enumerate() {
-        let suffix = if source.is_audio {
-            "wav"
-        } else if source.native_scrcpy.is_some() {
-            "mkv"
-        } else if is_qt_mov_source(source.recording_video_format) {
-            "mov"
-        } else {
-            "mkv"
-        };
-        let file = directory.join(format!(
-            "{stamp}_{:02}_{}.{}",
-            index + 1,
-            safe_name(&source.key),
-            suffix
-        ));
+    let planned_files = sources
+        .iter()
+        .enumerate()
+        .map(|(index, source)| {
+            let suffix = if source.is_audio {
+                "wav"
+            } else if source.native_scrcpy.is_some() {
+                "mkv"
+            } else if is_qt_mov_source(source.recording_video_format) {
+                "mov"
+            } else {
+                "mkv"
+            };
+            let stem = source
+                .file_stem
+                .as_ref()
+                .map(|stem| safe_mask_path(stem))
+                .unwrap_or_else(|| {
+                    PathBuf::from(format!(
+                        "{stamp}_{:02}_{}",
+                        index + 1,
+                        safe_name(&source.key)
+                    ))
+                });
+            masked_output_path(&directory, &stem, suffix)
+        })
+        .collect::<Vec<_>>();
+    let unique_files = planned_files
+        .iter()
+        .collect::<std::collections::HashSet<_>>();
+    if unique_files.len() != planned_files.len() {
+        return Err("Filename masks produce the same output path for multiple sources".into());
+    }
+    for file in &planned_files {
+        let parent = file
+            .parent()
+            .ok_or_else(|| format!("Output mask has no parent directory: {}", file.display()))?;
+        fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "Could not create output folder '{}': {error}",
+                parent.display()
+            )
+        })?;
+    }
+    for (source, file) in sources.iter().zip(planned_files) {
+        log::info!(
+            "Planned recording output for source '{}' (key='{}'): {}",
+            source.key,
+            source.key,
+            file.display()
+        );
         let escaped = file
             .to_string_lossy()
             .replace('\\', "\\\\")
@@ -782,7 +985,10 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
                 let _ = native.recording.finish();
             }
             for branch in branches {
-                remove_recording_branch(branch);
+                if let Err((branch, error)) = remove_recording_branch(branch) {
+                    log::error!("Could not remove preflight recording branch: {error}");
+                    std::mem::forget(branch);
+                }
             }
             return Err(format!(
                 "Refusing to overwrite existing recording '{}'",
@@ -821,6 +1027,7 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
                         session_start: session_start_instant,
                         timecode_range,
                         drift_probe,
+                        session_end: session_start_instant,
                     });
                     if let Some(entry) = manifest.files.last_mut() {
                         entry.timecode_rate = Some("30/1".into());
@@ -833,7 +1040,10 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
                         let _ = native.recording.finish();
                     }
                     for branch in branches {
-                        remove_recording_branch(branch);
+                        if let Err((branch, error)) = remove_recording_branch(branch) {
+                            log::error!("Could not remove preflight recording branch: {error}");
+                            std::mem::forget(branch);
+                        }
                     }
                     return Err(error);
                 }
@@ -847,7 +1057,10 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
             Ok(branch) => branch,
             Err(error) => {
                 for recording_branch in branches {
-                    remove_recording_branch(recording_branch);
+                    if let Err((branch, error)) = remove_recording_branch(recording_branch) {
+                        log::error!("Could not remove preflight recording branch: {error}");
+                        std::mem::forget(branch);
+                    }
                 }
                 return Err(error);
             }
@@ -861,7 +1074,10 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
         };
         if is_qt_mov && !gst::ElementFactory::find("qtmux").is_some() {
             for recording_branch in branches {
-                remove_recording_branch(recording_branch);
+                if let Err((branch, error)) = remove_recording_branch(recording_branch) {
+                    log::error!("Could not remove preflight recording branch: {error}");
+                    std::mem::forget(branch);
+                }
             }
             return Err("GStreamer qtmux is unavailable; cannot record MJPEG MOV".into());
         }
@@ -908,7 +1124,10 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
             }
             Err(error) => {
                 for recording_branch in branches {
-                    remove_recording_branch(recording_branch);
+                    if let Err((branch, error)) = remove_recording_branch(recording_branch) {
+                        log::error!("Could not remove preflight recording branch: {error}");
+                        std::mem::forget(branch);
+                    }
                 }
                 return Err(error);
             }
@@ -932,6 +1151,7 @@ pub fn finish(session: &mut Session) -> Result<Vec<PathBuf>, String> {
     let mut native_failures = Vec::new();
     let native_recordings = std::mem::take(&mut session.native_recordings);
     for mut native in native_recordings {
+        native.session_end = std::time::Instant::now();
         let result = native.recording.finish();
         session.finalize_native_timecode(&mut native);
         if let Err(error) = result {
@@ -1076,6 +1296,42 @@ mod tests {
     }
 
     #[test]
+    fn source_filename_masks_expand_unique_source_and_take_values() {
+        assert_eq!(
+            super::expand_source_mask(
+                "$source/$datetime_take$take",
+                "Front webcam",
+                7,
+                "2026-12-26",
+                "19_45_01",
+            ),
+            "Front_webcam/2026-12-26_19_45_01_take7"
+        );
+        assert_ne!(
+            super::expand_source_mask("$source_$take", "Camera A", 1, "d", "t"),
+            super::expand_source_mask("$source_$take", "Camera B", 1, "d", "t")
+        );
+        assert_eq!(
+            super::safe_mask_path(&super::expand_source_mask(
+                "$date/session_$take",
+                "Camera",
+                7,
+                "2026-12-26",
+                "19_45_01",
+            )),
+            std::path::PathBuf::from("2026-12-26/session_7")
+        );
+        assert_eq!(
+            super::masked_output_path(
+                std::path::Path::new("/tmp/out"),
+                std::path::Path::new("Front/session.mov"),
+                "mkv"
+            ),
+            std::path::PathBuf::from("/tmp/out/Front/session.mov.mkv")
+        );
+    }
+
+    #[test]
     fn stopping_recording_branch_leaves_capture_pipeline_running() {
         gst::init().expect("GStreamer should initialize");
         let pipeline = gst::parse::launch(
@@ -1192,6 +1448,72 @@ mod tests {
             .expect("remaining source file should finalize normally");
         first_pipeline.set_state(gst::State::Null).unwrap();
         second_pipeline.set_state(gst::State::Null).unwrap();
+    }
+
+    #[test]
+    fn removing_compressed_recording_branch_keeps_decoded_preview_alive() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        gst::init().expect("GStreamer should initialize");
+        if gst::ElementFactory::find("jpegenc").is_none()
+            || gst::ElementFactory::find("jpegdec").is_none()
+        {
+            return;
+        }
+        let pipeline = gst::parse::launch(
+            "videotestsrc is-live=true ! video/x-raw,width=64,height=64,framerate=15/1 ! jpegenc ! tee name=recording_tee recording_tee. ! queue ! decodebin ! videoconvert ! video/x-raw,format=RGBA ! tee name=capture_tee capture_tee. ! queue ! fakesink name=preview_sink sync=false",
+        )
+        .expect("compressed camera pipeline should parse")
+        .downcast::<gst::Pipeline>()
+        .expect("compressed camera source should create a pipeline");
+        let recording_tee = pipeline.by_name("recording_tee").unwrap();
+        let preview_sink = pipeline.by_name("preview_sink").unwrap();
+        let preview_count = Arc::new(AtomicUsize::new(0));
+        let counter = preview_count.clone();
+        preview_sink.static_pad("sink").unwrap().add_probe(
+            gst::PadProbeType::BUFFER,
+            move |_, _| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            },
+        );
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let (result, state, _) = pipeline.state(gst::ClockTime::from_seconds(5));
+        result.expect("compressed source should reach PLAYING");
+        assert_eq!(state, gst::State::Playing);
+        let branch = attach_recording_branch(
+            &pipeline,
+            &recording_tee,
+            "queue ! fakesink name=record_sink sync=false",
+            false,
+            "mjpeg-camera",
+            None,
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        finish_branch(branch, Duration::from_secs(2))
+            .expect("compressed recording branch should finalize");
+        let before = preview_count.load(Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while preview_count.load(Ordering::Relaxed) <= before
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            preview_count.load(Ordering::Relaxed) > before,
+            "decoded preview must continue after compressed recording branch teardown"
+        );
+        let bus = pipeline.bus().unwrap();
+        assert!(
+            bus.pop_filtered(&[gst::MessageType::Error]).is_none(),
+            "compressed source pipeline must not receive an error on recording stop"
+        );
+        assert_eq!(pipeline.state(gst::ClockTime::ZERO).1, gst::State::Playing);
+        pipeline.set_state(gst::State::Null).unwrap();
     }
 
     #[test]
@@ -1341,6 +1663,14 @@ mod tests {
         let (result, state, _) = pipeline.state(gst::ClockTime::from_seconds(5));
         result.unwrap();
         assert_eq!(state, gst::State::Playing);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while count.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            count.load(Ordering::Relaxed) > 0,
+            "preview should start before attaching recorder branches"
+        );
 
         for cycle in 0..3 {
             let branch = attach_recording_branch(
@@ -1352,7 +1682,6 @@ mod tests {
                 None,
             )
             .unwrap();
-            std::thread::sleep(Duration::from_millis(100));
             finish_branch(branch, Duration::from_secs(2)).unwrap();
             let before = count.load(Ordering::Relaxed);
             let deadline = std::time::Instant::now() + Duration::from_secs(2);

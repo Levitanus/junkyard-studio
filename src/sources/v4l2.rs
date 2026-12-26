@@ -231,7 +231,7 @@ pub fn pipeline_description(path: &str, mode: Option<&CameraMode>) -> String {
     )
 }
 
-pub fn set_control(path: &str, id: &str, value: i64) {
+pub fn set_control(path: &str, id: &str, value: i64) -> Result<(), String> {
     log::debug!("Setting V4L2 control {id}={value} on '{path}'");
     match Command::new("v4l2-ctl")
         .args(["-d", path, &format!("--set-ctrl={id}={value}")])
@@ -239,16 +239,21 @@ pub fn set_control(path: &str, id: &str, value: i64) {
     {
         Ok(output) if output.status.success() => {
             log::debug!("V4L2 control {id} updated successfully");
+            Ok(())
         }
         Ok(output) => {
-            log::error!(
+            let error = format!(
                 "v4l2-ctl failed setting {id}={value} on '{path}' ({}): {}",
                 output.status,
                 String::from_utf8_lossy(&output.stderr).trim()
             );
+            log::error!("{error}");
+            Err(error)
         }
         Err(error) => {
-            log::error!("Could not run v4l2-ctl for '{path}' control {id}: {error}");
+            let error = format!("Could not run v4l2-ctl for '{path}' control {id}: {error}");
+            log::error!("{error}");
+            Err(error)
         }
     }
 }

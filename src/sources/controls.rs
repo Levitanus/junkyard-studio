@@ -437,47 +437,6 @@ pub fn build_source_controls_with_sender(
                 );
             }
         }
-        SourceKind::PhoneCamera { cameras, .. } => {
-            let ids = cameras
-                .iter()
-                .map(|camera| format!("{} · {} {}", camera.id, camera.facing, camera.sensor_size))
-                .collect::<Vec<_>>();
-            if !ids.is_empty() {
-                let refs = ids.iter().map(String::as_str).collect::<Vec<_>>();
-                panel.append(&DropDown::new(
-                    Some(StringList::new(&refs)),
-                    None::<gtk4::Expression>,
-                ));
-            }
-            if let Some(camera) = cameras.first() {
-                let sizes = camera.sizes.iter().map(String::as_str).collect::<Vec<_>>();
-                if !sizes.is_empty() {
-                    panel.append(&DropDown::new(
-                        Some(StringList::new(&sizes)),
-                        None::<gtk4::Expression>,
-                    ));
-                }
-                let rates = camera.fps.iter().map(u32::to_string).collect::<Vec<_>>();
-                let refs = rates.iter().map(String::as_str).collect::<Vec<_>>();
-                if !refs.is_empty() {
-                    panel.append(&DropDown::new(
-                        Some(StringList::new(&refs)),
-                        None::<gtk4::Expression>,
-                    ));
-                }
-                let zoom = gtk4::Scale::with_range(
-                    Orientation::Horizontal,
-                    camera.min_zoom,
-                    camera.max_zoom.max(camera.min_zoom + 0.1),
-                    0.1,
-                );
-                zoom.set_value(camera.min_zoom);
-                panel.append(&zoom);
-            }
-            panel.append(&Label::new(Some(
-                "scrcpy does not expose ISO, shutter or manual white-balance controls.",
-            )));
-        }
         SourceKind::PhoneCameraApp { .. } => {
             let title = Label::new(Some("Local Android camera app"));
             title.add_css_class("heading");

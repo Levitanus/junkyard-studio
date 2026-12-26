@@ -1,8 +1,4 @@
-use std::{
-    fs,
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use std::fs;
 
 use gst::prelude::*;
 use gstreamer as gst;
@@ -21,7 +17,6 @@ pub struct Capture {
 pub enum RecordingVideoFormat {
     H264,
     Jpeg,
-    Vp9,
 }
 
 pub struct Runtime {
@@ -33,6 +28,7 @@ pub struct Runtime {
     pub preview_offset: gst::Element,
     pub preview_delay: gst::Element,
     pub scrcpy: Option<scrcpy::Running>,
+    pub scrcpy_config: Option<scrcpy::Config>,
     pub phonecam: Option<phonecam::Running>,
 }
 
@@ -206,12 +202,6 @@ pub fn start_capture_with_offset(
                     .map(|_| RecordingVideoFormat::Jpeg),
             )
         }
-        SourceKind::PhoneCamera { serial, cameras, .. } => (
-            String::new(),
-            false,
-            Some(scrcpy::camera_config(serial, cameras)?),
-            None,
-        ),
         SourceKind::PhoneDisplay { serial, .. } => (
             String::new(),
             false,
@@ -245,11 +235,7 @@ pub fn start_capture_with_offset(
     {
         let running = scrcpy::launch(config)?;
         let description = scrcpy::pipeline_description(running.read_fd);
-        let recording_video_format = match running.codec {
-            "h264" => Some(RecordingVideoFormat::H264),
-            "vp9" => Some(RecordingVideoFormat::Vp9),
-            _ => None,
-        };
+        let recording_video_format = None;
         (description, Some(running), recording_video_format)
     } else {
         (description, None, recording_video_format)
@@ -352,26 +338,6 @@ pub fn start_capture_with_offset(
         .by_name("preview_delay")
         .ok_or_else(|| "Preview delay queue element missing".to_string())?;
     preview_delay.set_property("min-threshold-time", offset_ns.max(0) as u64);
-    if phone_config.is_some() {
-        let tee_sink = tee
-            .static_pad("sink")
-            .ok_or_else(|| "Scrcpy capture tee has no sink pad".to_string())?;
-        let rate_window = Arc::new(Mutex::new((Instant::now(), 0_u64)));
-        tee_sink.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-            if info.buffer().is_some()
-                && let Ok(mut window) = rate_window.lock()
-            {
-                window.1 += 1;
-                let elapsed = window.0.elapsed();
-                if elapsed >= std::time::Duration::from_secs(5) {
-                    let fps = window.1 as f64 / elapsed.as_secs_f64();
-                    log::info!("Scrcpy decoded frame rate before tee branches: {fps:.1} fps");
-                    *window = (Instant::now(), 0);
-                }
-            }
-            gst::PadProbeReturn::Ok
-        });
-    }
     let phonecam_appsrc = if phonecam_stream.is_some() {
         Some(
             pipeline
@@ -422,6 +388,7 @@ pub fn start_capture_with_offset(
             preview_offset,
             preview_delay,
             scrcpy: scrcpy_runtime,
+            scrcpy_config: phone_config,
             phonecam: phonecam_runtime,
         },
         sink,
@@ -545,11 +512,23 @@ mod tests {
     }
 
     #[test]
-    fn scrcpy_pipeline_branches_encoded_video_before_decoder() {
+    fn scrcpy_pipeline_exposes_decoded_preview_and_compressed_source_tee() {
         let description = scrcpy::pipeline_description(42);
         let recording_tee = description.find("tee name=recording_tee").unwrap();
         let decoder = description.find("decodebin name=scrcpy_decodebin").unwrap();
+        let capture_tee = description.find("tee name=capture_tee").unwrap();
         assert!(recording_tee < decoder);
+        assert!(decoder < capture_tee);
+        assert!(description.contains("tee name=recording_tee recording_tee. ! queue ! decodebin"));
+        assert!(description.contains("queue max-size-time=1000000000"));
+        assert!(!description.contains("imagefreeze"));
+        assert!(!description.contains("max-size-time=200000000"));
         assert!(description.contains("scrcpy_demux.video_0"));
+    }
+
+    #[test]
+    fn scrcpy_pipeline_parses_with_encoded_recording_branch() {
+        gstreamer::init().expect("GStreamer should initialize for pipeline test");
+        assert!(gstreamer::parse::launch(&scrcpy::pipeline_description(42)).is_ok());
     }
 }

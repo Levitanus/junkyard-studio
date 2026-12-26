@@ -13,11 +13,6 @@ pub enum SourceKind {
         modes: Vec<v4l2::CameraMode>,
         controls: Vec<v4l2::CameraControl>,
     },
-    PhoneCamera {
-        serial: String,
-        name: String,
-        cameras: Vec<scrcpy::PhoneCamera>,
-    },
     PhoneCameraApp {
         serial: String,
         name: String,
@@ -34,7 +29,6 @@ impl SourceKind {
     pub fn label(&self) -> String {
         match self {
             Self::Camera { name, .. }
-            | Self::PhoneCamera { name, .. }
             | Self::PhoneCameraApp { name, .. }
             | Self::PhoneDisplay { name, .. } => name.clone(),
             Self::Screen => "Screen capture (X11)".into(),
@@ -45,7 +39,6 @@ impl SourceKind {
     pub fn key(&self) -> String {
         match self {
             Self::Camera { name, .. } => format!("v4l2:{name}"),
-            Self::PhoneCamera { serial, .. } => format!("android_camera:{serial}"),
             Self::PhoneCameraApp { serial, .. } => format!("android_camera_app:{serial}"),
             Self::PhoneDisplay { serial, .. } => format!("android_display:{serial}"),
             Self::Screen => "screen:x11".into(),
@@ -56,7 +49,6 @@ impl SourceKind {
     pub fn session_identity(&self) -> Option<(&'static str, &str)> {
         match self {
             Self::Camera { name, .. } => Some(("v4l2", name)),
-            Self::PhoneCamera { serial, .. } => Some(("android_camera", serial)),
             Self::PhoneCameraApp { serial, .. } => Some(("android_camera_app", serial)),
             Self::PhoneDisplay { serial, .. } => Some(("android_display", serial)),
             Self::Screen => Some(("screen", "x11")),

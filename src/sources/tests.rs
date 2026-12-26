@@ -1,9 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::sources::{
-        scrcpy::parse_phone_cameras,
-        v4l2::{parse_camera_modes, parse_controls},
-    };
+    use crate::sources::v4l2::{parse_camera_modes, parse_controls};
 
     #[test]
     fn parses_discrete_camera_modes_and_fps() {
@@ -42,16 +39,5 @@ mod tests {
         assert_eq!(controls[0].value, 4);
         assert!(controls[1].boolean);
         assert_eq!(controls[2].menu.len(), 3);
-    }
-
-    #[test]
-    fn parses_scrcpy_camera_list() {
-        let cameras = parse_phone_cameras(
-            "    --camera-id=0    (back, 4080x3072, fps={15, 24, 30}, zoom-range=[1, 10])\n",
-        );
-        assert_eq!(cameras.len(), 1);
-        assert_eq!(cameras[0].id, 0);
-        assert_eq!(cameras[0].fps, vec![15, 24, 30]);
-        assert_eq!(cameras[0].max_zoom, 10.0);
     }
 }

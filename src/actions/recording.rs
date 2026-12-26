@@ -16,12 +16,18 @@ pub struct Source {
     pub tee: gst::Element,
     pub is_audio: bool,
     pub video_format: Option<crate::sources::gstreamer::RecordingVideoFormat>,
+    pub native_scrcpy: Option<crate::sources::scrcpy::Config>,
 }
 
 pub struct Session {
     branches: Vec<RecordingBranch>,
+    native_recordings: Vec<NativeRecordingFile>,
     files: Vec<PathBuf>,
     started: std::time::Instant,
+}
+
+struct NativeRecordingFile {
+    recording: crate::sources::scrcpy::NativeRecording,
 }
 
 struct RecordingBranch {
@@ -38,6 +44,13 @@ struct RecordingBranch {
 impl Session {
     pub fn files(&self) -> &[PathBuf] {
         &self.files
+    }
+
+    pub fn check_health(&mut self) -> Result<(), String> {
+        for native in &mut self.native_recordings {
+            native.recording.check()?;
+        }
+        Ok(())
     }
 }
 
@@ -210,19 +223,22 @@ fn recording_branch_description(
     is_audio: bool,
     video_format: Option<crate::sources::gstreamer::RecordingVideoFormat>,
     escaped_path: &str,
-) -> String {
+) -> Result<String, String> {
     if is_audio {
-        format!(
+        Ok(format!(
             "queue ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! wavenc ! filesink name=record_sink location=\"{escaped_path}\""
-        )
+        ))
     } else {
-        let encoded = match video_format {
+        let encoded: String = match video_format {
             Some(crate::sources::gstreamer::RecordingVideoFormat::H264)
-            | Some(crate::sources::gstreamer::RecordingVideoFormat::Jpeg)
-            | Some(crate::sources::gstreamer::RecordingVideoFormat::Vp9) => "queue ! matroskamux",
-            None => "queue ! videoconvert ! video/x-raw,format=I420 ! matroskamux",
+            | Some(crate::sources::gstreamer::RecordingVideoFormat::Jpeg) => {
+                "queue ! matroskamux".into()
+            }
+            None => "queue ! videoconvert ! video/x-raw,format=I420 ! matroskamux".into(),
         };
-        format!("{encoded} ! filesink name=record_sink location=\"{escaped_path}\"")
+        Ok(format!(
+            "{encoded} ! filesink name=record_sink location=\"{escaped_path}\""
+        ))
     }
 }
 
@@ -273,7 +289,8 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
         })?;
 
     let stamp = timestamp_name();
-    let mut branches = Vec::new();
+    let mut branches: Vec<RecordingBranch> = Vec::new();
+    let mut native_recordings: Vec<NativeRecordingFile> = Vec::new();
     let mut files = Vec::new();
     for (index, source) in sources.iter().enumerate() {
         let suffix = if source.is_audio { "wav" } else { "mkv" };
@@ -287,18 +304,64 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
             .to_string_lossy()
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
-        let branch = recording_branch_description(source.is_audio, source.video_format, &escaped);
-        let record_tee = if source.video_format.is_some() {
-            source
+        if let Some(config) = &source.native_scrcpy {
+            if file.exists() {
+                if let Err(error) = fs::remove_file(&file) {
+                    for recording in &mut native_recordings {
+                        let _ = recording.recording.finish();
+                    }
+                    for branch in branches {
+                        remove_recording_branch(branch);
+                    }
+                    return Err(format!(
+                        "Could not remove previous native scrcpy output '{}': {error}",
+                        file.display()
+                    ));
+                }
+            }
+            match crate::sources::scrcpy::start_native_recording(config, file.clone()) {
+                Ok(recording) => {
+                    native_recordings.push(NativeRecordingFile { recording });
+                    files.push(file);
+                    continue;
+                }
+                Err(error) => {
+                    for recording in &mut native_recordings {
+                        let _ = recording.recording.finish();
+                    }
+                    for branch in branches {
+                        remove_recording_branch(branch);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let branch =
+            match recording_branch_description(source.is_audio, source.video_format, &escaped) {
+                Ok(branch) => branch,
+                Err(error) => {
+                    for recording in &mut native_recordings {
+                        let _ = recording.recording.finish();
+                    }
+                    for recording_branch in branches {
+                        remove_recording_branch(recording_branch);
+                    }
+                    return Err(error);
+                }
+            };
+        let record_tee = match source.video_format {
+            Some(_) => source
                 .pipeline
                 .by_name("recording_tee")
-                .ok_or_else(|| "Compressed recording tee is missing".to_string())?
-        } else {
-            source.tee.clone()
+                .ok_or_else(|| "Compressed recording tee is missing".to_string())?,
+            None => source.tee.clone(),
         };
         match attach_recording_branch(&source.pipeline, &record_tee, &branch) {
             Ok(recording_branch) => branches.push(recording_branch),
             Err(error) => {
+                for recording in &mut native_recordings {
+                    let _ = recording.recording.finish();
+                }
                 for recording_branch in branches {
                     remove_recording_branch(recording_branch);
                 }
@@ -309,6 +372,7 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
     }
     Ok(Session {
         branches,
+        native_recordings,
         files,
         started: std::time::Instant::now(),
     })
@@ -316,6 +380,15 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
 
 pub fn finish(session: &mut Session) -> Result<Vec<PathBuf>, String> {
     finish_branches(&mut session.branches)?;
+    let mut native_failures = Vec::new();
+    for native in &mut session.native_recordings {
+        if let Err(error) = native.recording.finish() {
+            native_failures.push(error);
+        }
+    }
+    if !native_failures.is_empty() {
+        return Err(native_failures.join("; "));
+    }
     for file in &session.files {
         if !file.exists() || file.metadata().map(|metadata| metadata.len()).unwrap_or(0) == 0 {
             return Err(format!("Output did not finalize: {}", file.display()));
@@ -338,12 +411,9 @@ mod tests {
 
     #[test]
     fn production_video_branches_copy_compressed_codecs() {
-        for codec in [
-            RecordingVideoFormat::H264,
-            RecordingVideoFormat::Jpeg,
-            RecordingVideoFormat::Vp9,
-        ] {
-            let description = recording_branch_description(false, Some(codec), "/tmp/out.mkv");
+        for codec in [RecordingVideoFormat::H264, RecordingVideoFormat::Jpeg] {
+            let description =
+                recording_branch_description(false, Some(codec), "/tmp/out.mkv").unwrap();
             assert!(description.contains("matroskamux"));
             assert!(!description.contains("vp8enc"));
             assert!(!description.contains("videoconvert"));
@@ -352,7 +422,7 @@ mod tests {
 
     #[test]
     fn production_video_fallback_is_lossless_raw_not_vp8() {
-        let description = recording_branch_description(false, None, "/tmp/out.mkv");
+        let description = recording_branch_description(false, None, "/tmp/out.mkv").unwrap();
         assert!(description.contains("format=I420"));
         assert!(description.contains("matroskamux"));
         assert!(!description.contains("vp8enc"));

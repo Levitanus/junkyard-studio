@@ -841,9 +841,16 @@ pub fn build_ui(app: &Application) {
         let start = std::time::Instant::now();
         let recording = recording.clone();
         let grid_recording = grid_recording.clone();
+        let recording_overview = overview.clone();
         glib::timeout_add_local(Duration::from_millis(33), move || {
             let mut statuses = Vec::new();
             let mut failed_sources = Vec::new();
+            if let Some(session) = recording.borrow_mut().as_mut()
+                && let Err(error) = session.check_health()
+            {
+                log::error!("Production recording failed: {error}");
+                recording_overview.set_text(&format!("Recording error · {error}"));
+            }
             for tile in tiles.borrow_mut().iter_mut() {
                 if tile.enabled
                     && let Some(runtime) = tile.runtime.as_mut()
@@ -1028,6 +1035,7 @@ pub fn build_ui(app: &Application) {
                             .unwrap_or_else(|| runtime.tee.clone()),
                         is_audio: tile.meter.is_some(),
                         video_format: runtime.recording_video_format,
+                        native_scrcpy: runtime.scrcpy_config.clone(),
                     })
                 })
                 .collect::<Result<Vec<_>, String>>();

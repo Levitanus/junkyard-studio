@@ -220,11 +220,12 @@ pub fn pipeline_description(path: &str, mode: Option<&CameraMode>) -> String {
     let caps = mode
         .map(|mode| format!(" caps={}", mode.caps()))
         .unwrap_or_default();
-    let decoder = if mode.is_none_or(|mode| mode.format == "MJPG") {
-        " ! decodebin"
-    } else {
-        ""
-    };
+    if mode.is_some_and(|mode| mode.format == "MJPG") {
+        return format!(
+            "{source} ! capsfilter name=camera_mode{caps} ! tee name=recording_tee recording_tee. ! queue ! decodebin ! videoconvert ! video/x-raw,format=RGBA ! tee name=capture_tee capture_tee. ! queue leaky=downstream max-size-buffers=1 ! appsink name=preview_sink max-buffers=1 drop=true sync=true"
+        );
+    }
+    let decoder = if mode.is_none() { " ! decodebin" } else { "" };
     format!(
         "{source} ! capsfilter name=camera_mode{caps}{decoder} ! videoconvert ! video/x-raw,format=RGBA ! tee name=capture_tee capture_tee. ! queue leaky=downstream max-size-buffers=1 ! appsink name=preview_sink max-buffers=1 drop=true sync=true"
     )

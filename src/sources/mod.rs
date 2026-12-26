@@ -1,5 +1,4 @@
 pub mod controls;
-pub mod droidcam;
 pub mod gstreamer;
 pub mod jack;
 pub mod phonecam;
@@ -27,10 +26,6 @@ pub enum SourceKind {
         serial: String,
         name: String,
     },
-    DroidCam {
-        serial: String,
-        name: String,
-    },
     Screen,
     JackAudio,
 }
@@ -41,8 +36,7 @@ impl SourceKind {
             Self::Camera { name, .. }
             | Self::PhoneCamera { name, .. }
             | Self::PhoneCameraApp { name, .. }
-            | Self::PhoneDisplay { name, .. }
-            | Self::DroidCam { name, .. } => name.clone(),
+            | Self::PhoneDisplay { name, .. } => name.clone(),
             Self::Screen => "Screen capture (X11)".into(),
             Self::JackAudio => "JACK audio input".into(),
         }
@@ -54,7 +48,6 @@ impl SourceKind {
             Self::PhoneCamera { serial, .. } => format!("android_camera:{serial}"),
             Self::PhoneCameraApp { serial, .. } => format!("android_camera_app:{serial}"),
             Self::PhoneDisplay { serial, .. } => format!("android_display:{serial}"),
-            Self::DroidCam { serial, .. } => format!("android_droidcam:{serial}"),
             Self::Screen => "screen:x11".into(),
             Self::JackAudio => "jack_audio:default".into(),
         }
@@ -66,7 +59,6 @@ impl SourceKind {
             Self::PhoneCamera { serial, .. } => Some(("android_camera", serial)),
             Self::PhoneCameraApp { serial, .. } => Some(("android_camera_app", serial)),
             Self::PhoneDisplay { serial, .. } => Some(("android_display", serial)),
-            Self::DroidCam { serial, .. } => Some(("android_droidcam", serial)),
             Self::Screen => Some(("screen", "x11")),
             Self::JackAudio => Some(("jack_audio", "default")),
         }

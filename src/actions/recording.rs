@@ -3,7 +3,7 @@ use std::{
     io,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    thread,
+    sync::mpsc::{self, Receiver},
     time::Duration,
 };
 
@@ -15,12 +15,24 @@ pub struct Source {
     pub pipeline: gst::Pipeline,
     pub tee: gst::Element,
     pub is_audio: bool,
+    pub video_format: Option<crate::sources::gstreamer::RecordingVideoFormat>,
 }
 
 pub struct Session {
-    pipelines: Vec<gst::Pipeline>,
+    branches: Vec<RecordingBranch>,
     files: Vec<PathBuf>,
     started: std::time::Instant,
+}
+
+struct RecordingBranch {
+    pipeline: gst::Pipeline,
+    bin: gst::Bin,
+    tee: gst::Element,
+    tee_pad: gst::Pad,
+    bin_sink: gst::Pad,
+    eos: Receiver<()>,
+    eos_sent: bool,
+    eos_received: bool,
 }
 
 impl Session {
@@ -83,7 +95,7 @@ fn attach_recording_branch(
     pipeline: &gst::Pipeline,
     tee: &gst::Element,
     description: &str,
-) -> Result<(), String> {
+) -> Result<RecordingBranch, String> {
     log::debug!("Adding recording branch: {description}");
     let branch = gst::parse::bin_from_description(description, true).map_err(|error| {
         log::error!("Could not parse recording branch: {error}");
@@ -96,10 +108,10 @@ fn attach_recording_branch(
     let src = tee
         .request_pad_simple("src_%u")
         .ok_or_else(|| "No tee pad available".to_string())?;
-    let sink = branch
+    let bin_sink = branch
         .static_pad("sink")
         .ok_or_else(|| "Recording branch has no sink pad".to_string())?;
-    src.link(&sink).map_err(|error| {
+    src.link(&bin_sink).map_err(|error| {
         log::error!("Could not link tee pad to recording branch: {error:?}");
         format!("Could not link recording branch: {error:?}")
     })?;
@@ -107,7 +119,111 @@ fn attach_recording_branch(
         log::error!("Could not synchronize recording branch state: {error}");
         error.to_string()
     })?;
+    let sink = branch
+        .by_name("record_sink")
+        .ok_or_else(|| "Recording branch has no record_sink element".to_string())?;
+    let sink_pad = sink
+        .static_pad("sink")
+        .ok_or_else(|| "Recording sink has no sink pad".to_string())?;
+    let (eos_tx, eos_rx) = mpsc::channel();
+    sink_pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        if info
+            .event()
+            .is_some_and(|event| event.type_() == gst::EventType::Eos)
+        {
+            let _ = eos_tx.send(());
+        }
+        gst::PadProbeReturn::Ok
+    });
+    Ok(RecordingBranch {
+        pipeline: pipeline.clone(),
+        bin: branch,
+        tee: tee.clone(),
+        tee_pad: src,
+        bin_sink,
+        eos: eos_rx,
+        eos_sent: false,
+        eos_received: false,
+    })
+}
+
+fn remove_recording_branch(branch: RecordingBranch) {
+    if let Err(error) = branch.bin.set_state(gst::State::Null) {
+        log::warn!("Could not stop recording branch: {error}");
+    }
+    if branch.tee_pad.is_linked()
+        && let Some(sink_pad) = branch.bin.static_pad("sink")
+        && let Err(error) = branch.tee_pad.unlink(&sink_pad)
+    {
+        log::warn!("Could not unlink recording branch from tee: {error:?}");
+    }
+    branch.tee.release_request_pad(&branch.tee_pad);
+    if let Err(error) = branch.pipeline.remove(&branch.bin) {
+        log::warn!("Could not remove recording branch from pipeline: {error}");
+    }
+}
+
+fn finish_branches(branches: &mut Vec<RecordingBranch>) -> Result<(), String> {
+    log::info!(
+        "Sending downstream EOS to {} recording branch(es)",
+        branches.len()
+    );
+    for branch in branches.iter_mut() {
+        if !branch.eos_sent && !branch.bin_sink.send_event(gst::event::Eos::new()) {
+            log::warn!(
+                "Could not send EOS to recording branch on {}",
+                branch.tee_pad.name()
+            );
+        } else {
+            log::debug!("EOS queued for recording branch {}", branch.tee_pad.name());
+            branch.eos_sent = true;
+        }
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut failed = Vec::new();
+    for branch in branches.iter_mut().filter(|branch| !branch.eos_received) {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if branch.eos.recv_timeout(remaining).is_ok() {
+            log::debug!(
+                "EOS reached recording filesink on {}",
+                branch.tee_pad.name()
+            );
+            branch.eos_received = true;
+        } else {
+            failed.push(branch.tee_pad.name().to_string());
+        }
+    }
+    if !failed.is_empty() {
+        // Keep the muxers and the session handles alive so the user can retry finalization.
+        return Err(format!(
+            "Timed out waiting for recording branches to finalize: {}",
+            failed.join(", ")
+        ));
+    }
+    for branch in branches.drain(..) {
+        remove_recording_branch(branch);
+    }
     Ok(())
+}
+
+fn recording_branch_description(
+    is_audio: bool,
+    video_format: Option<crate::sources::gstreamer::RecordingVideoFormat>,
+    escaped_path: &str,
+) -> String {
+    if is_audio {
+        format!(
+            "queue ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! wavenc ! filesink name=record_sink location=\"{escaped_path}\""
+        )
+    } else {
+        let encoded = match video_format {
+            Some(crate::sources::gstreamer::RecordingVideoFormat::H264)
+            | Some(crate::sources::gstreamer::RecordingVideoFormat::Jpeg)
+            | Some(crate::sources::gstreamer::RecordingVideoFormat::Vp9) => "queue ! matroskamux",
+            None => "queue ! videoconvert ! video/x-raw,format=I420 ! matroskamux",
+        };
+        format!("{encoded} ! filesink name=record_sink location=\"{escaped_path}\"")
+    }
 }
 
 pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> {
@@ -157,7 +273,7 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
         })?;
 
     let stamp = timestamp_name();
-    let mut pipelines = Vec::new();
+    let mut branches = Vec::new();
     let mut files = Vec::new();
     for (index, source) in sources.iter().enumerate() {
         let suffix = if source.is_audio { "wav" } else { "mkv" };
@@ -171,61 +287,35 @@ pub fn start(sources: &[Source], directory: PathBuf) -> Result<Session, String> 
             .to_string_lossy()
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
-        let branch = if source.is_audio {
-            format!(
-                "queue ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! wavenc ! filesink location=\"{escaped}\""
-            )
+        let branch = recording_branch_description(source.is_audio, source.video_format, &escaped);
+        let record_tee = if source.video_format.is_some() {
+            source
+                .pipeline
+                .by_name("recording_tee")
+                .ok_or_else(|| "Compressed recording tee is missing".to_string())?
         } else {
-            format!(
-                "queue ! videoconvert ! video/x-raw,format=I420 ! vp8enc deadline=1 cpu-used=8 target-bitrate=5000000 ! matroskamux ! filesink location=\"{escaped}\""
-            )
+            source.tee.clone()
         };
-        attach_recording_branch(&source.pipeline, &source.tee, &branch)?;
-        pipelines.push(source.pipeline.clone());
+        match attach_recording_branch(&source.pipeline, &record_tee, &branch) {
+            Ok(recording_branch) => branches.push(recording_branch),
+            Err(error) => {
+                for recording_branch in branches {
+                    remove_recording_branch(recording_branch);
+                }
+                return Err(error);
+            }
+        }
         files.push(file);
     }
     Ok(Session {
-        pipelines,
+        branches,
         files,
         started: std::time::Instant::now(),
     })
 }
 
-pub fn finish(session: Session) -> Result<Vec<PathBuf>, String> {
-    log::info!(
-        "Stopping recording and sending EOS to {} pipeline(s)",
-        session.pipelines.len()
-    );
-    for pipeline in &session.pipelines {
-        if !pipeline.send_event(gst::event::Eos::new()) {
-            log::warn!("Could not send EOS to a recording pipeline");
-        }
-    }
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    let eos_received = loop {
-        if std::time::Instant::now() >= deadline {
-            break false;
-        }
-        let all_done = session.pipelines.iter().all(|pipeline| {
-            pipeline
-                .bus()
-                .and_then(|bus| bus.pop_filtered(&[gst::MessageType::Eos]))
-                .is_some()
-        });
-        if all_done {
-            log::debug!("All recording pipelines reached EOS");
-            break true;
-        }
-        thread::sleep(Duration::from_millis(50));
-    };
-    if !eos_received {
-        log::error!("Timed out waiting for recording pipelines to finalize (8s)");
-    }
-    for pipeline in &session.pipelines {
-        if let Err(error) = pipeline.set_state(gst::State::Null) {
-            log::warn!("Could not stop recording pipeline: {error}");
-        }
-    }
+pub fn finish(session: &mut Session) -> Result<Vec<PathBuf>, String> {
+    finish_branches(&mut session.branches)?;
     for file in &session.files {
         if !file.exists() || file.metadata().map(|metadata| metadata.len()).unwrap_or(0) == 0 {
             return Err(format!("Output did not finalize: {}", file.display()));
@@ -236,5 +326,71 @@ pub fn finish(session: Session) -> Result<Vec<PathBuf>, String> {
         session.started.elapsed().as_secs_f64(),
         session.files
     );
-    Ok(session.files)
+    Ok(session.files.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{attach_recording_branch, finish_branches, recording_branch_description};
+    use crate::sources::gstreamer::RecordingVideoFormat;
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+
+    #[test]
+    fn production_video_branches_copy_compressed_codecs() {
+        for codec in [
+            RecordingVideoFormat::H264,
+            RecordingVideoFormat::Jpeg,
+            RecordingVideoFormat::Vp9,
+        ] {
+            let description = recording_branch_description(false, Some(codec), "/tmp/out.mkv");
+            assert!(description.contains("matroskamux"));
+            assert!(!description.contains("vp8enc"));
+            assert!(!description.contains("videoconvert"));
+        }
+    }
+
+    #[test]
+    fn production_video_fallback_is_lossless_raw_not_vp8() {
+        let description = recording_branch_description(false, None, "/tmp/out.mkv");
+        assert!(description.contains("format=I420"));
+        assert!(description.contains("matroskamux"));
+        assert!(!description.contains("vp8enc"));
+    }
+
+    #[test]
+    fn stopping_recording_branch_leaves_capture_pipeline_running() {
+        gst::init().expect("GStreamer should initialize");
+        let pipeline = gst::parse::launch(
+            "videotestsrc is-live=true ! tee name=capture_tee capture_tee. ! queue ! fakesink name=preview_sink sync=false",
+        )
+        .expect("test capture pipeline should parse")
+        .downcast::<gst::Pipeline>()
+        .expect("test description should create a pipeline");
+        let tee = pipeline
+            .by_name("capture_tee")
+            .expect("capture tee should exist");
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("capture pipeline should start");
+
+        let branch = attach_recording_branch(
+            &pipeline,
+            &tee,
+            "queue ! fakesink name=record_sink sync=false",
+        )
+        .expect("recording branch should attach");
+        finish_branches(&mut vec![branch]).expect("recording branch should finalize");
+
+        let (state_result, state, _) = pipeline.state(gst::ClockTime::from_seconds(2));
+        state_result.expect("capture pipeline state query should succeed");
+        assert_eq!(
+            state,
+            gst::State::Playing,
+            "recording stop must not stop the live capture pipeline"
+        );
+        pipeline
+            .set_state(gst::State::Null)
+            .expect("test capture pipeline should stop");
+    }
 }

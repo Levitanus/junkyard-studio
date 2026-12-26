@@ -17,6 +17,8 @@ pub struct SavedSource {
     pub camera_mode: Option<CameraMode>,
     #[serde(default)]
     pub controls: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub offset_ms: i64,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -31,6 +33,7 @@ impl SavedSource {
             enabled: true,
             camera_mode: None,
             controls: BTreeMap::new(),
+            offset_ms: 0,
             extra: BTreeMap::new(),
         })
     }
@@ -82,6 +85,10 @@ impl SessionFile {
 
 fn current_version() -> u32 {
     CURRENT_VERSION
+}
+
+pub fn effective_offset_ms(offset_ms: i64, minimum_offset_ms: i64) -> i64 {
+    offset_ms.saturating_sub(minimum_offset_ms).max(0)
 }
 
 #[cfg(test)]
@@ -140,5 +147,28 @@ mod tests {
         let output = serde_json::to_value(session).expect("session should serialize");
         assert_eq!(output["future_metadata"]["x"], 1);
         assert_eq!(output["sources"][0]["future_setting"], 7);
+    }
+
+    #[test]
+    fn source_offsets_default_and_round_trip_as_signed_milliseconds() {
+        let mut session: SessionFile = serde_json::from_str(
+            r#"{"sources":[{"source_type":"v4l2","identifier":"cam","label":"Camera"}]}"#,
+        )
+        .expect("old session should load");
+        assert_eq!(session.sources[0].offset_ms, 0);
+        session.sources[0].offset_ms = -125;
+        let output = serde_json::to_value(session).expect("session should serialize");
+        assert_eq!(output["sources"][0]["offset_ms"], -125);
+    }
+
+    #[test]
+    fn normalized_offsets_preserve_relative_delays_and_have_zero_origin() {
+        let configured = [-250_i64, 0, 125];
+        let minimum = *configured.iter().min().expect("at least one source");
+        let effective = configured.map(|offset| super::effective_offset_ms(offset, minimum));
+
+        assert_eq!(effective, [0, 250, 375]);
+        assert_eq!(effective[1] - effective[0], configured[1] - configured[0]);
+        assert_eq!(effective[2] - effective[1], configured[2] - configured[1]);
     }
 }

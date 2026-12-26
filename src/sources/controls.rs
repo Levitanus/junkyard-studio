@@ -6,8 +6,7 @@ use gtk4::{
 };
 
 use crate::sources::{
-    SourceKind,
-    phonecam,
+    SourceKind, phonecam,
     v4l2::{self, CameraMode},
 };
 
@@ -27,15 +26,6 @@ pub fn build_source_controls_with_sender(
         panel.remove(&child);
     }
     match source {
-        SourceKind::DroidCam { .. } => {
-            let title = Label::new(Some("DroidCam"));
-            title.add_css_class("heading");
-            title.set_halign(gtk4::Align::Start);
-            panel.append(&title);
-            panel.append(&Label::new(Some(
-                "Direct JPEG stream over ADB. Adjust camera settings in the DroidCam phone app.",
-            )));
-        }
         SourceKind::Camera {
             path,
             controls,
@@ -485,7 +475,7 @@ pub fn build_source_controls_with_sender(
                 panel.append(&zoom);
             }
             panel.append(&Label::new(Some(
-                "scrcpy does not expose ISO, shutter or manual WB. For those, use the direct DroidCam stream and adjust settings in its phone app.",
+                "scrcpy does not expose ISO, shutter or manual white-balance controls.",
             )));
         }
         SourceKind::PhoneCameraApp { .. } => {
@@ -502,9 +492,7 @@ pub fn build_source_controls_with_sender(
                 )));
                 return;
             };
-            let controls = phonecam_controls
-                .cloned()
-                .unwrap_or_default();
+            let controls = phonecam_controls.cloned().unwrap_or_default();
             build_phonecam_controls(panel, &send, &controls);
         }
         SourceKind::PhoneDisplay { .. } => panel.append(&Label::new(Some(
@@ -520,9 +508,24 @@ pub fn build_source_controls_with_sender(
 
 fn shutter_speeds(min_ns: i64, max_ns: i64) -> Vec<i64> {
     const STANDARD_SPEEDS_NS: [i64; 19] = [
-        125_000, 250_000, 500_000, 1_000_000, 2_000_000, 4_000_000, 8_000_000,
-        16_666_667, 20_000_000, 25_000_000, 33_333_333, 40_000_000, 50_000_000,
-        66_666_667, 100_000_000, 125_000_000, 250_000_000, 500_000_000,
+        125_000,
+        250_000,
+        500_000,
+        1_000_000,
+        2_000_000,
+        4_000_000,
+        8_000_000,
+        16_666_667,
+        20_000_000,
+        25_000_000,
+        33_333_333,
+        40_000_000,
+        50_000_000,
+        66_666_667,
+        100_000_000,
+        125_000_000,
+        250_000_000,
+        500_000_000,
         1_000_000_000,
     ];
     let minimum = min_ns.max(1);
@@ -684,12 +687,7 @@ fn build_phonecam_controls(
         panel.append(&auto);
         let row = GtkBox::new(Orientation::Horizontal, 8);
         row.append(&Label::new(Some("Focus")));
-        let scale = gtk4::Scale::with_range(
-            Orientation::Horizontal,
-            min,
-            max.max(min + 0.1),
-            0.1,
-        );
+        let scale = gtk4::Scale::with_range(Orientation::Horizontal, min, max.max(min + 0.1), 0.1);
         scale.set_hexpand(true);
         scale.set_draw_value(true);
         scale.set_digits(1);
@@ -720,7 +718,11 @@ fn build_phonecam_controls(
 
     // White balance: auto modes vs manual gains.
     if !controls.awb_modes.is_empty() {
-        let names = controls.awb_modes.iter().map(String::as_str).collect::<Vec<_>>();
+        let names = controls
+            .awb_modes
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
         let row = GtkBox::new(Orientation::Horizontal, 8);
         row.append(&Label::new(Some("White balance")));
         let selector = DropDown::new(Some(StringList::new(&names)), None::<gtk4::Expression>);
@@ -782,12 +784,7 @@ fn build_phonecam_controls(
     if let Some((min, max)) = controls.zoom {
         let row = GtkBox::new(Orientation::Horizontal, 8);
         row.append(&Label::new(Some("Zoom")));
-        let scale = gtk4::Scale::with_range(
-            Orientation::Horizontal,
-            min,
-            max.max(min + 0.1),
-            0.1,
-        );
+        let scale = gtk4::Scale::with_range(Orientation::Horizontal, min, max.max(min + 0.1), 0.1);
         scale.set_hexpand(true);
         scale.set_draw_value(true);
         scale.set_digits(1);
@@ -1143,7 +1140,11 @@ mod tests {
     fn shutter_speed_choices_are_conventional_and_within_sensor_range() {
         let speeds = shutter_speeds(10_000_000, 100_000_000);
         assert!(speeds.contains(&20_000_000));
-        assert!(speeds.iter().all(|speed| (10_000_000..=100_000_000).contains(speed)));
+        assert!(
+            speeds
+                .iter()
+                .all(|speed| (10_000_000..=100_000_000).contains(speed))
+        );
         assert_eq!(format_shutter_speed(20_000_000), "1/50");
         assert_eq!(format_shutter_speed(1_000_000_000), "1s");
     }

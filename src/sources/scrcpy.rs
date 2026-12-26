@@ -28,6 +28,7 @@ pub struct Running {
     pub feeder: JoinHandle<()>,
     pub logger: JoinHandle<()>,
     pub read_fd: i32,
+    pub codec: &'static str,
     failure: Arc<Mutex<Option<String>>>,
 }
 
@@ -108,10 +109,6 @@ pub fn discover_sources() -> Vec<SourceKind> {
                 cameras,
             });
         }
-        sources.push(SourceKind::DroidCam {
-            serial: serial.to_string(),
-            name: format!("{phone_name} · DroidCam"),
-        });
     }
     sources
 }
@@ -171,13 +168,17 @@ fn parse_dimensions(value: &str) -> Option<(u32, u32)> {
 
 pub fn pipeline_description(read_fd: i32) -> String {
     format!(
-        "fdsrc fd={read_fd} ! matroskademux ! decodebin ! videoconvert ! video/x-raw,format=RGBA ! tee name=capture_tee capture_tee. ! queue leaky=downstream max-size-buffers=1 ! appsink name=preview_sink max-buffers=1 drop=true sync=true"
+        "fdsrc fd={read_fd} ! matroskademux name=scrcpy_demux scrcpy_demux.video_0 ! tee name=recording_tee recording_tee. ! queue ! decodebin name=scrcpy_decodebin ! tee name=capture_tee capture_tee. ! queue leaky=downstream max-size-buffers=1 ! videoconvert ! video/x-raw,format=RGBA ! appsink name=preview_sink max-buffers=1 drop=true sync=true"
     )
 }
 
 pub fn launch(config: &Config) -> Result<Running, String> {
     let mut args = vec!["--serial".to_string(), config.serial.clone()];
     let codec = select_scrcpy_codec(has_decoder("video/x-h264"), has_decoder("video/x-vp9"))?;
+    log::info!(
+        "Selected scrcpy video codec '{codec}' for '{}' (encoding is performed by the phone)",
+        config.serial
+    );
     args.push(format!("--video-codec={codec}"));
     args.push(if config.camera {
         "--video-source=camera".into()
@@ -295,6 +296,7 @@ pub fn launch(config: &Config) -> Result<Running, String> {
         feeder,
         logger,
         read_fd: read_num,
+        codec,
         failure,
     })
 }
@@ -408,6 +410,21 @@ fn select_scrcpy_codec(h264_available: bool, vp9_available: bool) -> Result<&'st
 #[cfg(test)]
 mod tests {
     use super::{select_scrcpy_codec, startup_failure};
+
+    #[test]
+    fn preview_conversion_is_after_the_recording_tee() {
+        let description = super::pipeline_description(42);
+        let tee = description.find("tee name=capture_tee").unwrap();
+        let convert = description.find("videoconvert").unwrap();
+        let rgba = description.find("format=RGBA").unwrap();
+        assert!(tee < convert);
+        assert!(convert < rgba);
+        assert!(!description.contains("videoscale"));
+        assert!(!description.contains("width=480,height=360"));
+        assert!(
+            description.contains("appsink name=preview_sink max-buffers=1 drop=true sync=true")
+        );
+    }
 
     #[test]
     fn reports_scrcpy_camera_busy_instead_of_downstream_errors() {

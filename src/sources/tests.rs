@@ -22,7 +22,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_droidcam_yu12_mode_to_gstreamer_i420() {
+    fn maps_v4l2_yu12_mode_to_gstreamer_i420() {
         let mode = parse_camera_modes(
             "[0]: 'YU12' (Planar YUV 4:2:0)\n\tSize: Discrete 1920x1080\n\t\tInterval: Discrete 0.033s (30.000 fps)\n",
         )

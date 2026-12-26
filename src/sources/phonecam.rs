@@ -75,11 +75,16 @@ fn parse_capabilities(text: &str) -> CameraControls {
         let values: Vec<&str> = parts.collect();
         match key {
             "iso" if values.len() >= 2 => {
-                controls.iso = Some((values[0].parse().unwrap_or(0), values[1].parse().unwrap_or(0)));
+                controls.iso = Some((
+                    values[0].parse().unwrap_or(0),
+                    values[1].parse().unwrap_or(0),
+                ));
             }
             "exposure" if values.len() >= 2 => {
-                controls.exposure =
-                    Some((values[0].parse().unwrap_or(0), values[1].parse().unwrap_or(0)));
+                controls.exposure = Some((
+                    values[0].parse().unwrap_or(0),
+                    values[1].parse().unwrap_or(0),
+                ));
             }
             "ev" if values.len() >= 3 => {
                 controls.ev = Some((
@@ -368,7 +373,10 @@ impl Running {
         let guard = match self.control_socket.lock() {
             Ok(guard) => guard,
             Err(_) => {
-                log::warn!("Android camera control lock was poisoned for '{}'", self.serial);
+                log::warn!(
+                    "Android camera control lock was poisoned for '{}'",
+                    self.serial
+                );
                 return;
             }
         };
@@ -391,7 +399,10 @@ impl Running {
             frame
         };
         if let Err(error) = socket.write_all(&frame).and_then(|()| socket.flush()) {
-            log::warn!("Could not send camera control '{command}' to '{}': {error}", self.serial);
+            log::warn!(
+                "Could not send camera control '{command}' to '{}': {error}",
+                self.serial
+            );
         } else {
             log::debug!("Sent camera control '{command}' to '{}'", self.serial);
         }
@@ -527,9 +538,7 @@ fn ensure_installed(serial: &str) -> Result<(), String> {
         .args(["-s", serial, "shell", "pm", "path", PACKAGE])
         .output()
         .map_err(|error| format!("Could not check Android camera app on '{serial}': {error}"))?;
-    if output.status.success()
-        && String::from_utf8_lossy(&output.stdout).contains("package:")
-    {
+    if output.status.success() && String::from_utf8_lossy(&output.stdout).contains("package:") {
         return Ok(());
     }
     if !output.status.success() && output.status.code() != Some(1) {
@@ -691,7 +700,10 @@ impl Drop for AdbForward {
 
 #[cfg(test)]
 mod tests {
-    use std::{io::{Cursor, Write}, net::TcpListener};
+    use std::{
+        io::{Cursor, Write},
+        net::TcpListener,
+    };
 
     use super::{
         CameraControls, Packet, parse_capabilities, read_capabilities, read_handshake, read_packet,

@@ -48,6 +48,7 @@ struct SourceTile {
     label: String,
     kind: Option<SourceKind>,
     saved: SavedSource,
+    effective_offset_ms: i64,
     enabled: bool,
     active_mode: Option<sources::v4l2::CameraMode>,
     stop: Arc<AtomicBool>,
@@ -61,10 +62,169 @@ struct SourceTile {
     status: Label,
     timeline: Label,
     meter: Option<ProgressBar>,
+    health_indicator: Label,
     frame: Frame,
 }
 
+fn install_theme() {
+    let provider = gtk4::CssProvider::new();
+    provider.load_from_data(
+        "\
+        @define-color window_bg_color #17191B;\
+        @define-color view_bg_color #202326;\
+        @define-color headerbar_bg_color #202326;\
+        @define-color card_bg_color #292D30;\
+        @define-color popover_bg_color #292D30;\
+        @define-color sidebar_bg_color #202326;\
+        @define-color theme_fg_color #E5E8E4;\
+        @define-color theme_text_color #E5E8E4;\
+        @define-color secondary_text_color #AAB2B0;\
+        @define-color accent_color #B6D957;\
+        @define-color accent_bg_color #B6D957;\
+        @define-color accent_fg_color #17191B;\
+        @define-color borders #353A3D;\
+        @define-color theme_bg_color #202326;\
+        @define-color theme_base_color #202326;\
+        @define-color theme_selected_bg_color #B6D957;\
+        @define-color theme_selected_fg_color #17191B;\
+        @define-color insensitive_bg_color #202326;\
+        @define-color insensitive_fg_color #AAB2B0;\
+        window, .background {\
+            background-color: @window_bg_color;\
+            color: @theme_fg_color;\
+        }\
+        frame {\
+            border-color: @borders;\
+        }\
+        button, menubutton, dropdown, combobox, entry, spinbutton, textview,\
+        .dropdown, .card {\
+            background-color: @card_bg_color;\
+            background-image: none;\
+            box-shadow: none;\
+            border-color: @borders;\
+            outline-color: @borders;\
+            color: @theme_fg_color;\
+        }\
+        button > *, menubutton > button, dropdown > button, combobox > button {\
+            background-color: transparent;\
+            background-image: none;\
+            box-shadow: none;\
+            color: @theme_fg_color;\
+        }\
+        popover, popover > contents, popover contents, menu, .menu,\
+        .popover, modelbutton, listview, row {\
+            background-color: @card_bg_color;\
+            background-image: none;\
+            color: @theme_fg_color;\
+        }\
+        label.dim-label {\
+            color: @secondary_text_color;\
+        }\
+        menubar, menubar > item, .view, listview, .menu {\
+            background-color: @view_bg_color;\
+            background-image: none;\
+            color: @theme_fg_color;\
+        }\
+        button:hover, menubutton:hover, dropdown:hover, modelbutton:hover,\
+        menuitem:hover {\
+            background-color: #343A3D;\
+            background-image: none;\
+            color: @theme_fg_color;\
+        }\
+        button:checked, button:active, dropdown:active, modelbutton:active,\
+        row:selected, selection {\
+            background-color: @accent_bg_color;\
+            background-image: none;\
+            color: @accent_fg_color;\
+        }\
+        button:disabled, entry:disabled, dropdown:disabled, spinbutton:disabled {\
+            background-color: @view_bg_color;\
+            color: @secondary_text_color;\
+        }\
+        button.record-button {\
+            background-color: @accent_bg_color;\
+            color: #17191B;\
+            font-weight: bold;\
+        }\
+        button.record-button label {\
+            color: #17191B;\
+        }\
+        button.record-button:hover {\
+            background-color: #C7E66B;\
+            color: #17191B;\
+        }\
+        button.record-button:hover label {\
+            color: #17191B;\
+        }\
+        button, entry, dropdown, combobox, spinbutton {\
+            border-color: @borders;\
+            outline-color: @borders;\
+            box-shadow: none;\
+        }\
+        checkbutton check {\
+            background-color: @view_bg_color;\
+            background-image: none;\
+            border-color: @borders;\
+            color: @theme_fg_color;\
+        }\
+        checkbutton:checked check, checkbutton check:checked {\
+            background-color: @accent_color;\
+            background-image: none;\
+            border-color: @accent_color;\
+            color: @accent_fg_color;\
+        }\
+        checkbutton:checked check label {\
+            color: @accent_fg_color;\
+        }\
+        scale trough, scale.horizontal trough, scale.vertical trough,\
+        scale trough fill, scale.horizontal trough fill, scale.vertical trough fill {\
+            background: @card_bg_color;\
+            background-color: @card_bg_color;\
+            background-image: none;\
+            border-color: @borders;\
+        }\
+        scale highlight, scale trough highlight,\
+        scale.horizontal trough highlight, scale.vertical trough highlight {\
+            background-color: @accent_color;\
+            background-image: none;\
+            border-color: @accent_color;\
+        }\
+        scale slider {\
+            background-color: @accent_color;\
+            background-image: none;\
+            border-color: @borders;\
+            box-shadow: none;\
+        }\
+        scale:disabled trough, scale:disabled trough > highlight,\
+        scale:disabled trough > fill, scale:disabled slider {\
+            background-color: @card_bg_color;\
+            background-image: none;\
+            border-color: @borders;\
+            color: @secondary_text_color;\
+            box-shadow: none;\
+        }\
+        progressbar progress {\
+            background-color: @accent_bg_color;\
+        }\
+        .health-indicator.success {\
+            color: @accent_color;\
+        }\
+        .health-indicator.error {\
+            color: #fb7185;\
+        }\
+        ",
+    );
+    if let Some(display) = gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
+
 pub fn build_ui(app: &Application) {
+    install_theme();
     log::debug!("Building main application window");
     let window = ApplicationWindow::builder()
         .application(app)
@@ -82,6 +242,9 @@ pub fn build_ui(app: &Application) {
     let overview = Label::new(Some("Waiting for sources…"));
     overview.set_halign(gtk4::Align::Start);
     overview.add_css_class("dim-label");
+    let live_status = Label::new(Some("Waiting for source status…"));
+    live_status.set_halign(gtk4::Align::Start);
+    live_status.add_css_class("dim-label");
 
     root.append(&gtk4::PopoverMenuBar::from_model(Some(&file_menu::menu())));
 
@@ -118,6 +281,8 @@ pub fn build_ui(app: &Application) {
         "Start or stop the selected source preview. Unavailable sources can be retried here.",
     ));
     let controls_scroll_content = GtkBox::new(Orientation::Vertical, 6);
+    controls_scroll_content.set_size_request(300, -1);
+    controls_scroll_content.set_hexpand(true);
     let name_mask_panel = GtkBox::new(Orientation::Vertical, 4);
     let control_panel = GtkBox::new(Orientation::Vertical, 6);
     control_panel.set_sensitive(false);
@@ -141,8 +306,17 @@ pub fn build_ui(app: &Application) {
         .child(&controls_scroll_content)
         .hexpand(true)
         .vexpand(false)
+        .hscrollbar_policy(gtk4::PolicyType::Automatic)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
         .min_content_height(200)
         .build();
+    let controls_height_cap = gdk::Display::default()
+        .map(|display| display.monitors())
+        .and_then(|monitors| monitors.item(0))
+        .and_then(|monitor| glib::object::Cast::downcast::<gdk::Monitor>(monitor).ok())
+        .map(|monitor| (monitor.geometry().height() / 5).max(200))
+        .unwrap_or(200);
+    source_controls_scroll.set_max_content_height(controls_height_cap);
     let controls_column = GtkBox::new(Orientation::Vertical, 6);
     controls_column.set_hexpand(true);
     controls_column.set_vexpand(false);
@@ -161,11 +335,13 @@ pub fn build_ui(app: &Application) {
     active_source_column.append(&source_enabled);
 
     let source_controls_row = GtkBox::new(Orientation::Horizontal, 10);
-    source_controls_row.set_size_request(-1, 200);
     source_controls_row.set_hexpand(true);
     source_controls_row.set_vexpand(false);
     source_controls_row.append(&active_source_column);
     source_controls_row.append(&controls_column);
+    controls_column.set_hexpand(true);
+    controls_column.set_halign(gtk4::Align::Fill);
+    source_controls_row.set_halign(gtk4::Align::Fill);
     let active_source_expander = gtk4::Expander::new(Some("Active source controls"));
     active_source_expander.set_expanded(true);
     active_source_expander.set_hexpand(true);
@@ -181,9 +357,15 @@ pub fn build_ui(app: &Application) {
         .build();
     output_path.set_tooltip_text(Some("Folder where recordings are saved"));
     let browse_button = Button::with_label("Browse…");
-    let record_button = Button::with_label("Start recording");
-    let stop_button = Button::with_label("Stop recording");
-    stop_button.set_sensitive(false);
+    let record_button = Button::with_label("Start production recording");
+    record_button.add_css_class("record-button");
+    let grid_record_button = Button::with_label("Start grid test");
+    grid_record_button.set_tooltip_text(Some(
+        "Record the visible source mosaic and the JACK audio reference into one Matroska file.",
+    ));
+    let monitor_model = StringList::new(&["Grid", "Selected source", "Health only"]);
+    let monitor_selector = DropDown::new(Some(monitor_model), None::<gtk4::Expression>);
+    monitor_selector.set_selected(0);
 
     let output_row = GtkBox::new(Orientation::Horizontal, 8);
     output_row.append(&Label::new(Some("Output folder")));
@@ -199,21 +381,28 @@ pub fn build_ui(app: &Application) {
     toolbar.append(&Label::new(Some("Take")));
     toolbar.append(&take_number);
     toolbar.append(&record_button);
-    toolbar.append(&stop_button);
+    toolbar.append(&grid_record_button);
+    toolbar.append(&Label::new(Some("Monitor")));
+    toolbar.append(&monitor_selector);
 
     let grid = gtk4::Grid::builder()
         .column_spacing(12)
         .row_spacing(12)
         .column_homogeneous(true)
-        .row_homogeneous(true)
+        .row_homogeneous(false)
         .hexpand(true)
         .vexpand(true)
         .build();
+    grid.set_hexpand(true);
+    grid.set_vexpand(true);
     root.append(&overview);
+    root.append(&live_status);
     let scroll = ScrolledWindow::builder()
         .child(&grid)
         .hexpand(true)
         .vexpand(true)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
         .build();
     root.append(&scroll);
     root.append(&output_row);
@@ -250,14 +439,18 @@ pub fn build_ui(app: &Application) {
     let tiles: Rc<RefCell<Vec<SourceTile>>> = Rc::new(RefCell::new(Vec::new()));
     let control_panel = control_panel.clone();
     let recording: Rc<RefCell<Option<recording_actions::Session>>> = Rc::new(RefCell::new(None));
+    let grid_recording: Rc<RefCell<Option<crate::actions::grid_recording::Session>>> =
+        Rc::new(RefCell::new(None));
     let clock = gst::SystemClock::obtain().upcast::<gst::Clock>();
     let shared_base_time = clock.time();
-
     active_source_selector.connect_selected_notify({
         let tiles = tiles.clone();
         let control_panel = control_panel.clone();
         let source_enabled = source_enabled.clone();
         let recording = recording.clone();
+        let grid_recording = grid_recording.clone();
+        let grid = grid.clone();
+        let monitor_selector = monitor_selector.clone();
         move |selector| {
             let selected = selector.selected() as usize;
             let selected_source = {
@@ -271,9 +464,30 @@ pub fn build_ui(app: &Application) {
                     log::debug!("Selected active source '{}'", source.label());
                 }
                 build_active_source_controls(&control_panel, &tiles, selected, &recording);
+                update_monitor_layout(
+                    &grid,
+                    &tiles.borrow(),
+                    monitor_selector.selected(),
+                    selected,
+                );
                 source_enabled.set_active(enabled);
-                control_panel.set_sensitive(enabled && recording.borrow().is_none());
+                control_panel.set_sensitive(
+                    recording.borrow().is_none() && grid_recording.borrow().is_none(),
+                );
             }
+        }
+    });
+    monitor_selector.connect_selected_notify({
+        let grid = grid.clone();
+        let tiles = tiles.clone();
+        let active_source_selector = active_source_selector.clone();
+        move |selector| {
+            update_monitor_layout(
+                &grid,
+                &tiles.borrow(),
+                selector.selected(),
+                active_source_selector.selected() as usize,
+            );
         }
     });
     source_enabled.connect_toggled({
@@ -281,8 +495,10 @@ pub fn build_ui(app: &Application) {
         let tiles = tiles.clone();
         let grid = grid.clone();
         let active_source_selector = active_source_selector.clone();
+        let monitor_selector = monitor_selector.clone();
         let control_panel = control_panel.clone();
         let recording = recording.clone();
+        let grid_recording = grid_recording.clone();
         let sources = available_sources.clone();
         let source_model = source_model.clone();
         let overview = overview.clone();
@@ -301,10 +517,14 @@ pub fn build_ui(app: &Application) {
                 return;
             };
             if desired_enabled == currently_enabled {
-                control_panel.set_sensitive(desired_enabled && recording.borrow().is_none());
+                control_panel.set_sensitive(
+                    desired_enabled
+                        && recording.borrow().is_none()
+                        && grid_recording.borrow().is_none(),
+                );
                 return;
             }
-            if recording.borrow().is_some() {
+            if recording.borrow().is_some() || grid_recording.borrow().is_some() {
                 button.set_active(currently_enabled);
                 return;
             }
@@ -314,6 +534,11 @@ pub fn build_ui(app: &Application) {
                 let Some(tile) = active_tiles.get_mut(selected) else {
                     return;
                 };
+                // Capture live settings before stopping the source. For V4L2, the
+                // controls are applied directly to the device and may not yet be
+                // reflected in tile.saved; snapshot_source reads the current values.
+                saved = snapshot_source(tile);
+                saved.enabled = false;
                 let (kind, active_mode, label, clock, base_time) = (
                     tile.kind.clone(),
                     tile.active_mode.clone(),
@@ -345,8 +570,11 @@ pub fn build_ui(app: &Application) {
                     }
                 }
                 drop(active_tiles);
-                control_panel.set_sensitive(false);
+                apply_normalized_offsets(&mut tiles.borrow_mut());
                 build_active_source_controls(&control_panel, &tiles, selected, &recording);
+                control_panel.set_sensitive(
+                    recording.borrow().is_none() && grid_recording.borrow().is_none(),
+                );
                 overview.set_text(&format!("Stopped source '{label}'."));
                 return;
             }
@@ -365,14 +593,22 @@ pub fn build_ui(app: &Application) {
                 overview.set_text(&message);
                 file_menu::show_error(&window, &message);
                 button.set_active(false);
-                control_panel.set_sensitive(false);
+                build_active_source_controls(&control_panel, &tiles, selected, &recording);
+                control_panel.set_sensitive(
+                    recording.borrow().is_none() && grid_recording.borrow().is_none(),
+                );
                 return;
             };
             apply_saved_controls(&source, &saved);
             refresh_source_controls(&mut source);
             let mode = selected_camera_mode(&source, &saved);
-            let capture =
-                start_source_capture(&source, mode.as_ref(), &capture_clock, shared_base_time);
+            let capture = start_source_capture(
+                &source,
+                mode.as_ref(),
+                &capture_clock,
+                shared_base_time,
+                saved.offset_ms,
+            );
             let capture = match capture {
                 Ok(capture) => capture,
                 Err(error) => {
@@ -427,8 +663,16 @@ pub fn build_ui(app: &Application) {
                     return;
                 }
             }
-            control_panel.set_sensitive(true);
+            apply_normalized_offsets(&mut tiles.borrow_mut());
+            update_monitor_layout(
+                &grid,
+                &tiles.borrow(),
+                monitor_selector.selected(),
+                active_source_selector.selected() as usize,
+            );
             build_active_source_controls(&control_panel, &tiles, selected, &recording);
+            control_panel
+                .set_sensitive(recording.borrow().is_none() && grid_recording.borrow().is_none());
             overview.set_text(&format!("Enabled source '{}'.", saved.label));
         }
     });
@@ -444,8 +688,9 @@ pub fn build_ui(app: &Application) {
         let clock = clock.clone();
         let overview = overview.clone();
         let recording = recording.clone();
+        let grid_recording = grid_recording.clone();
         add_button.connect_clicked(move |_| {
-            if recording.borrow().is_some() {
+            if recording.borrow().is_some() || grid_recording.borrow().is_some() {
                 overview.set_text("Stop recording before changing sources.");
                 return;
             }
@@ -467,19 +712,24 @@ pub fn build_ui(app: &Application) {
                 return;
             };
             let mode = selected_camera_mode(&source, &saved);
-            match start_source_capture(&source, mode.as_ref(), &clock, shared_base_time).and_then(
-                |capture| {
-                    create_source_tile(
-                        Some(source.clone()),
-                        saved.clone(),
-                        mode,
-                        Some(capture),
-                        "Starting…".into(),
-                        &clock,
-                        shared_base_time,
-                    )
-                },
-            ) {
+            match start_source_capture(
+                &source,
+                mode.as_ref(),
+                &clock,
+                shared_base_time,
+                saved.offset_ms,
+            )
+            .and_then(|capture| {
+                create_source_tile(
+                    Some(source.clone()),
+                    saved.clone(),
+                    mode,
+                    Some(capture),
+                    "Starting…".into(),
+                    &clock,
+                    shared_base_time,
+                )
+            }) {
                 Ok(tile) => {
                     let position = tiles.borrow().len();
                     let col = (position % 2) as i32;
@@ -487,6 +737,7 @@ pub fn build_ui(app: &Application) {
                     let added_label = tile.label.clone();
                     grid.attach(&tile.frame, col, row, 1, 1);
                     tiles.borrow_mut().push(tile);
+                    apply_normalized_offsets(&mut tiles.borrow_mut());
                     let labels = active_source_labels(&tiles);
                     sync_active_source_list(&active_source_model, &labels);
                     active_source_selector.set_selected(position as u32);
@@ -514,10 +765,12 @@ pub fn build_ui(app: &Application) {
         let active_source_selector = active_source_selector.clone();
         let source_enabled = source_enabled.clone();
         let control_panel = control_panel.clone();
+        let monitor_selector = monitor_selector.clone();
         let overview = overview.clone();
         let recording = recording.clone();
+        let grid_recording = grid_recording.clone();
         remove_button.connect_clicked(move |_| {
-            if recording.borrow().is_some() {
+            if recording.borrow().is_some() || grid_recording.borrow().is_some() {
                 overview.set_text("Stop recording before removing a source.");
                 return;
             }
@@ -557,20 +810,37 @@ pub fn build_ui(app: &Application) {
                 }
             } else if let Some(last_index) = next_selection {
                 active_source_selector.set_selected(selected.min(last_index) as u32);
+                build_active_source_controls(
+                    &control_panel,
+                    &tiles,
+                    active_source_selector.selected() as usize,
+                    &recording,
+                );
+                source_enabled
+                    .set_active(tiles.borrow()[active_source_selector.selected() as usize].enabled);
+                control_panel.set_sensitive(true);
             }
-            rebuild_grid(&grid, &tiles.borrow());
+            update_monitor_layout(
+                &grid,
+                &tiles.borrow(),
+                monitor_selector.selected(),
+                active_source_selector.selected() as usize,
+            );
+            apply_normalized_offsets(&mut tiles.borrow_mut());
             overview.set_text("Removed the selected source.");
         });
     }
 
     {
         let tiles = tiles.clone();
-        let overview = overview.clone();
+        let live_status = live_status.clone();
         let window = window.clone();
         let source_enabled = source_enabled.clone();
         let active_source_selector = active_source_selector.clone();
         let control_panel = control_panel.clone();
         let start = std::time::Instant::now();
+        let recording = recording.clone();
+        let grid_recording = grid_recording.clone();
         glib::timeout_add_local(Duration::from_millis(33), move || {
             let mut statuses = Vec::new();
             let mut failed_sources = Vec::new();
@@ -595,6 +865,18 @@ pub fn build_ui(app: &Application) {
                     && let Some(update) = latest.take()
                 {
                     tile.status.set_text(&update.status);
+                    let healthy = tile.enabled
+                        && update.status.starts_with("Live · ")
+                        && !update.status.starts_with("Error · ");
+                    tile.health_indicator.set_text(&format!(
+                        "●  {} · {}",
+                        tile.label,
+                        if healthy { "healthy" } else { "unhealthy" }
+                    ));
+                    tile.health_indicator.remove_css_class("success");
+                    tile.health_indicator.remove_css_class("error");
+                    tile.health_indicator
+                        .add_css_class(if healthy { "success" } else { "error" });
                     if let Some(frame) = update.frame {
                         let texture = gdk::MemoryTexture::new(
                             frame.width,
@@ -613,9 +895,16 @@ pub fn build_ui(app: &Application) {
                         .unwrap_or_else(|| "PTS unavailable".into());
                     let running_time = update
                         .running_time_ns
-                        .map(|ns| format!("session {:.3}s", ns as f64 / 1_000_000_000.0))
+                        .map(|ns| {
+                            let offset_ns = tile.effective_offset_ms.saturating_mul(1_000_000);
+                            let aligned_ns = (i128::from(ns) + i128::from(offset_ns)).max(0);
+                            format!("aligned {:.3}s", aligned_ns as f64 / 1_000_000_000.0)
+                        })
                         .unwrap_or_else(|| "session time unavailable".into());
-                    tile.timeline.set_text(&format!("{running_time} · {pts}"));
+                    tile.timeline.set_text(&format!(
+                        "offset {:+}ms · {running_time} · source {pts}",
+                        tile.effective_offset_ms
+                    ));
                     if let (Some(meter), Some(level)) = (&tile.meter, update.level) {
                         meter.set_fraction(level.clamp(0.0, 1.0));
                         meter.set_text(Some(&format!("Input level · {:.0}%", level * 100.0)));
@@ -628,6 +917,18 @@ pub fn build_ui(app: &Application) {
                 statuses.push(tile.status.text().to_string());
             }
             if !failed_sources.is_empty() {
+                if recording.borrow().is_some()
+                    && let Some(mut session) = recording.borrow_mut().take()
+                {
+                    if let Err(error) = recording_actions::finish(&mut session) {
+                        log::error!("Recording finalization after source failure failed: {error}");
+                    }
+                }
+                if grid_recording.borrow().is_some() {
+                    log::error!(
+                        "Grid recording input failed; use Stop grid test to finalize the recording"
+                    );
+                }
                 let selected = active_source_selector.selected() as usize;
                 let selected_key = tiles.borrow().get(selected).map(|tile| tile.key.clone());
                 if selected_key.is_some_and(|key| {
@@ -647,11 +948,11 @@ pub fn build_ui(app: &Application) {
             }
             let elapsed = start.elapsed().as_secs_f64();
             if statuses.is_empty() {
-                overview.set_text(
+                live_status.set_text(
                     "No sources in monitor. Select a camera, X11 screen, or JACK input above.",
                 );
             } else {
-                overview.set_text(&format!(
+                live_status.set_text(&format!(
                     "Session clock {:.1}s · {} source(s) · {}",
                     elapsed,
                     statuses.len(),
@@ -667,14 +968,40 @@ pub fn build_ui(app: &Application) {
         let tiles = tiles.clone();
         let output_path = output_path.clone();
         let record_button = record_button.clone();
-        let stop_button = stop_button.clone();
+        let take_number = take_number.clone();
         let control_panel = control_panel.clone();
         let source_enabled = source_enabled.clone();
         let overview = overview.clone();
+        let grid_recording = grid_recording.clone();
         let record_button_action = record_button.clone();
-        let stop_button_action = stop_button.clone();
         record_button.connect_clicked(move |_| {
             if recording.borrow().is_some() {
+                let result = recording
+                    .borrow_mut()
+                    .as_mut()
+                    .map(recording_actions::finish);
+                match result {
+                    Some(Ok(files)) => {
+                        log::info!("Recording finalized: {files:?}");
+                        overview.set_text(&format!("Saved {} source files", files.len()));
+                        recording.borrow_mut().take();
+                        record_button_action.set_label("Start production recording");
+                        take_number.set_value(take_number.value() + 1.0);
+                        source_enabled.set_sensitive(true);
+                        control_panel.set_sensitive(source_enabled.is_active());
+                    }
+                    Some(Err(error)) => {
+                        log::error!("Recording finalization failed: {error}");
+                        overview.set_text(&format!(
+                            "Could not finalize yet; click Stop to retry: {error}"
+                        ));
+                    }
+                    None => {}
+                }
+                return;
+            }
+            if grid_recording.borrow().is_some() {
+                overview.set_text("Stop the grid test before starting production recording.");
                 return;
             }
             let tiles = tiles.borrow();
@@ -695,8 +1022,12 @@ pub fn build_ui(app: &Application) {
                     Ok(recording_actions::Source {
                         key: tile.key.clone(),
                         pipeline: runtime.pipeline.clone(),
-                        tee: runtime.tee.clone(),
+                        tee: runtime
+                            .recording_tee
+                            .clone()
+                            .unwrap_or_else(|| runtime.tee.clone()),
                         is_audio: tile.meter.is_some(),
+                        video_format: runtime.recording_video_format,
                     })
                 })
                 .collect::<Result<Vec<_>, String>>();
@@ -722,8 +1053,7 @@ pub fn build_ui(app: &Application) {
                         session.files().len()
                     ));
                     *recording.borrow_mut() = Some(session);
-                    record_button_action.set_sensitive(false);
-                    stop_button_action.set_sensitive(true);
+                    record_button_action.set_label("Stop production recording");
                     control_panel.set_sensitive(false);
                     source_enabled.set_sensitive(false);
                 }
@@ -737,31 +1067,98 @@ pub fn build_ui(app: &Application) {
 
     {
         let recording = recording.clone();
-        let overview = overview.clone();
+        let grid_recording = grid_recording.clone();
+        let tiles = tiles.clone();
+        let output_path = output_path.clone();
+        let clock = clock.clone();
+        let shared_base_time = shared_base_time;
+        let grid_record_button = grid_record_button.clone();
         let record_button = record_button.clone();
-        let stop_button = stop_button.clone();
-        let take_number = take_number.clone();
-        let control_panel = control_panel.clone();
         let source_enabled = source_enabled.clone();
-        let record_button_action = record_button.clone();
-        let stop_button_action = stop_button.clone();
-        stop_button.connect_clicked(move |_| {
-            if let Some(session) = recording.borrow_mut().take() {
-                match recording_actions::finish(session) {
-                    Ok(files) => {
-                        log::info!("Recording finalized: {files:?}");
-                        overview.set_text(&format!("Saved {} source files", files.len()));
+        let control_panel = control_panel.clone();
+        let overview = overview.clone();
+        let window = window.clone();
+        let grid_record_button_action = grid_record_button.clone();
+        grid_record_button.connect_clicked(move |_| {
+            log::info!("Grid recording button clicked");
+            if grid_recording.borrow().is_some() {
+                let result = grid_recording
+                    .borrow_mut()
+                    .as_mut()
+                    .map(crate::actions::grid_recording::finish);
+                match result {
+                    Some(Ok(file)) => {
+                        grid_recording.borrow_mut().take();
+                        overview.set_text(&format!("Grid timing test saved: {}", file.display()));
+                        grid_record_button_action.set_label("Start grid test");
+                        record_button.set_sensitive(true);
+                        source_enabled.set_sensitive(true);
+                        control_panel.set_sensitive(source_enabled.is_active());
                     }
-                    Err(error) => {
-                        log::error!("Recording finalization failed: {error}");
-                        overview.set_text(&format!("Finalization issue: {error}"));
+                    Some(Err(error)) => {
+                        log::error!("Grid test finalization failed: {error}");
+                        overview.set_text(&format!("Grid stop failed; see error: {error}"));
+                        file_menu::show_error(&window, &error);
                     }
+                    None => {}
                 }
-                take_number.set_value(take_number.value() + 1.0);
-                record_button_action.set_sensitive(true);
-                stop_button_action.set_sensitive(false);
-                source_enabled.set_sensitive(true);
-                control_panel.set_sensitive(source_enabled.is_active());
+                return;
+            }
+            if recording.borrow().is_some() {
+                overview.set_text("Stop production recording before starting a grid test.");
+                return;
+            }
+            let tiles_ref = tiles.borrow();
+            let inputs = tiles_ref
+                .iter()
+                .filter(|tile| tile.enabled)
+                .map(|tile| {
+                    let runtime = tile
+                        .runtime
+                        .as_ref()
+                        .ok_or_else(|| format!("Source '{}' is unavailable", tile.label))?;
+                    Ok(crate::actions::grid_recording::Source {
+                        key: tile.label.clone(),
+                        pipeline: runtime.pipeline.clone(),
+                        tee: runtime.tee.clone(),
+                        is_audio: tile.meter.is_some(),
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>();
+            let inputs = match inputs {
+                Ok(inputs) => inputs,
+                Err(error) => {
+                    overview.set_text(&error);
+                    return;
+                }
+            };
+            match crate::actions::grid_recording::start(
+                &inputs,
+                PathBuf::from(output_path.text().as_str()),
+                &clock,
+                shared_base_time,
+            ) {
+                Ok(session) => {
+                    log::info!(
+                        "Grid recording started for {} source(s): {}",
+                        inputs.len(),
+                        session.file().display()
+                    );
+                    overview.set_text(&format!(
+                        "Recording grid sync test: {}",
+                        session.file().display()
+                    ));
+                    *grid_recording.borrow_mut() = Some(session);
+                    grid_record_button_action.set_label("Stop grid test");
+                    record_button.set_sensitive(false);
+                    source_enabled.set_sensitive(false);
+                    control_panel.set_sensitive(false);
+                }
+                Err(error) => {
+                    log::error!("Could not start grid test: {error}");
+                    overview.set_text(&format!("Could not start grid test: {error}"));
+                    file_menu::show_error(&window, &error);
+                }
             }
         });
     }
@@ -771,8 +1168,9 @@ pub fn build_ui(app: &Application) {
         let source_model = source_model.clone();
         let overview = overview.clone();
         let recording = recording.clone();
+        let grid_recording = grid_recording.clone();
         refresh_button.connect_clicked(move |_| {
-            if recording.borrow().is_some() {
+            if recording.borrow().is_some() || grid_recording.borrow().is_some() {
                 overview.set_text("Stop recording before refreshing sources.");
                 return;
             }
@@ -784,13 +1182,19 @@ pub fn build_ui(app: &Application) {
 
     window.connect_close_request({
         let recording = recording.clone();
+        let grid_recording = grid_recording.clone();
         let tiles = tiles.clone();
         move |_| {
             log::info!("Application window close requested");
-            if let Some(session) = recording.borrow_mut().take() {
-                if let Err(error) = recording_actions::finish(session) {
+            if let Some(mut session) = recording.borrow_mut().take() {
+                if let Err(error) = recording_actions::finish(&mut session) {
                     log::error!("Could not finalize recording during shutdown: {error}");
                 }
+            }
+            if let Some(mut session) = grid_recording.borrow_mut().take()
+                && let Err(error) = crate::actions::grid_recording::finish(&mut session)
+            {
+                log::error!("Could not finalize grid test during shutdown: {error}");
             }
             for tile in tiles.borrow_mut().drain(..) {
                 stop_source_tile(tile);
@@ -827,11 +1231,13 @@ pub fn build_ui(app: &Application) {
             let control_panel = control_panel.clone();
             let sources = available_sources.clone();
             let source_model = source_model.clone();
+            let monitor_selector = monitor_selector.clone();
             let recording = recording.clone();
+            let grid_recording = grid_recording.clone();
             let overview = overview.clone();
             let clock = clock.clone();
             move |path| {
-                if recording.borrow().is_some() {
+                if recording.borrow().is_some() || grid_recording.borrow().is_some() {
                     return Err("Stop recording before loading a session.".into());
                 }
                 let saved_session = SessionFile::read(&path)?;
@@ -869,8 +1275,13 @@ pub fn build_ui(app: &Application) {
                     if saved.enabled {
                         apply_saved_controls(&source, &saved);
                         refresh_source_controls(&mut source);
-                        match start_source_capture(&source, mode.as_ref(), &clock, shared_base_time)
-                        {
+                        match start_source_capture(
+                            &source,
+                            mode.as_ref(),
+                            &clock,
+                            shared_base_time,
+                            saved.offset_ms,
+                        ) {
                             Ok(capture) => match create_source_tile(
                                 Some(source.clone()),
                                 saved.clone(),
@@ -922,14 +1333,17 @@ pub fn build_ui(app: &Application) {
                     }
                 }
 
-                for (index, tile) in restored_tiles.iter().enumerate() {
-                    attach_tile_frame(&grid, index, &tile.frame);
-                }
                 let labels = restored_tiles
                     .iter()
                     .map(|tile| tile.label.clone())
                     .collect::<Vec<_>>();
                 *tiles.borrow_mut() = restored_tiles;
+                update_monitor_layout(
+                    &grid,
+                    &tiles.borrow(),
+                    monitor_selector.selected(),
+                    active_source_selector.selected() as usize,
+                );
                 sync_active_source_list(&active_source_model, &labels);
                 if labels.is_empty() {
                     source_enabled.set_active(false);
@@ -1046,6 +1460,11 @@ fn create_source_tile(
     timeline.add_css_class("monospace");
 
     let content = GtkBox::new(Orientation::Vertical, 8);
+    let health_indicator = Label::new(Some(&format!("●  {label} · initializing")));
+    health_indicator.set_halign(gtk4::Align::Start);
+    health_indicator.add_css_class("health-indicator");
+    content.append(&health_indicator);
+    health_indicator.set_visible(false);
     if let Some(picture) = &picture {
         content.append(picture);
     }
@@ -1059,12 +1478,14 @@ fn create_source_tile(
     frame.set_hexpand(true);
     frame.set_vexpand(true);
 
+    let effective_offset_ms = if enabled { saved.offset_ms } else { 0 };
     Ok(SourceTile {
         frame,
         key,
         label,
         kind: source,
         saved,
+        effective_offset_ms,
         enabled,
         active_mode,
         stop,
@@ -1078,6 +1499,7 @@ fn create_source_tile(
         status,
         timeline,
         meter,
+        health_indicator,
     })
 }
 
@@ -1102,14 +1524,17 @@ fn start_source_capture(
     mode: Option<&sources::v4l2::CameraMode>,
     clock: &gst::Clock,
     shared_base_time: gst::ClockTime,
+    offset_ms: i64,
 ) -> Result<sources::gstreamer::Capture, String> {
-    if let Some(mode) = mode
+    let capture = if let Some(mode) = mode
         && matches!(source, SourceKind::Camera { .. })
     {
         sources::gstreamer::start_capture_with_mode(source, mode, clock, shared_base_time)
     } else {
         sources::gstreamer::start_capture(source, clock, shared_base_time)
-    }
+    }?;
+    capture.runtime.set_offset_ms(offset_ms);
+    Ok(capture)
 }
 
 fn apply_saved_controls(source: &SourceKind, saved: &SavedSource) {
@@ -1179,6 +1604,7 @@ fn build_active_source_controls(
         panel.remove(&child);
     }
     if !enabled {
+        append_source_offset_control(panel, tiles, index);
         panel.append(&Label::new(Some(&format!(
             "{}. Enable the source to restore its controls.",
             if source.is_some() {
@@ -1190,11 +1616,14 @@ fn build_active_source_controls(
         return;
     }
     let Some(source) = source else {
+        append_source_offset_control(panel, tiles, index);
         panel.append(&Label::new(Some(&format!("{label} is unavailable."))));
         return;
     };
     let tiles = tiles.clone();
     let recording = recording.clone();
+    let mode_tiles = tiles.clone();
+    let mode_recording = recording.clone();
     let phonecam_controls = tiles
         .borrow()
         .get(index)
@@ -1227,25 +1656,84 @@ fn build_active_source_controls(
         &source,
         active_mode.as_ref(),
         move |mode| {
-        if recording.borrow().is_some() {
-            log::warn!("Ignoring camera mode change while recording");
-            return;
-        }
-        let mut active_tiles = tiles.borrow_mut();
-        let Some(tile) = active_tiles.get_mut(index) else {
-            log::warn!("Could not apply camera mode: active source index {index} is invalid");
-            return;
-        };
-        if tile.active_mode.as_ref() == Some(mode) {
-            return;
-        }
-        if let Err(error) = restart_tile_for_mode(tile, mode) {
-            log::error!("Could not apply camera mode to '{}': {error}", tile.label);
-        }
+            if mode_recording.borrow().is_some() {
+                log::warn!("Ignoring camera mode change while recording");
+                return;
+            }
+            let mut active_tiles = mode_tiles.borrow_mut();
+            let Some(tile) = active_tiles.get_mut(index) else {
+                log::warn!("Could not apply camera mode: active source index {index} is invalid");
+                return;
+            };
+            if tile.active_mode.as_ref() == Some(mode) {
+                return;
+            }
+            if let Err(error) = restart_tile_for_mode(tile, mode) {
+                log::error!("Could not apply camera mode to '{}': {error}", tile.label);
+            }
         },
         Some(send_control),
         Some(&phonecam_controls),
     );
+    append_source_offset_control(panel, &tiles, index);
+}
+
+fn append_source_offset_control(
+    panel: &GtkBox,
+    tiles: &Rc<RefCell<Vec<SourceTile>>>,
+    index: usize,
+) {
+    let offset_row = GtkBox::new(Orientation::Horizontal, 8);
+    let offset_label = Label::new(Some("Source offset (ms)"));
+    offset_label.set_halign(gtk4::Align::Start);
+    let offset = SpinButton::with_range(-600_000.0, 600_000.0, 1.0);
+    let offset_value = tiles
+        .borrow()
+        .get(index)
+        .map(|tile| tile.saved.offset_ms)
+        .unwrap_or_default();
+    offset.set_value(offset_value as f64);
+    offset.set_tooltip_text(Some(
+        "Positive delays this source. Relative offsets are normalized so the earliest source starts at zero.",
+    ));
+    offset.set_sensitive(true);
+    offset.connect_value_changed({
+        let tiles = tiles.clone();
+        move |spin| {
+            {
+                if let Some(tile) = tiles.borrow_mut().get_mut(index) {
+                    tile.saved.offset_ms = spin.value_as_int() as i64;
+                }
+            }
+            apply_normalized_offsets(&mut tiles.borrow_mut());
+        }
+    });
+    offset_row.append(&offset_label);
+    offset_row.append(&offset);
+    panel.append(&offset_row);
+}
+
+fn apply_normalized_offsets(tiles: &mut [SourceTile]) {
+    let minimum = tiles
+        .iter()
+        .filter(|tile| tile.enabled)
+        .map(|tile| tile.saved.offset_ms)
+        .min()
+        .unwrap_or(0);
+    for tile in tiles {
+        let effective_ms = if tile.enabled {
+            crate::session::effective_offset_ms(tile.saved.offset_ms, minimum)
+        } else {
+            0
+        };
+        if effective_ms == tile.effective_offset_ms {
+            continue;
+        }
+        if let Some(runtime) = tile.runtime.as_ref() {
+            runtime.set_offset_ms(effective_ms);
+        }
+        tile.effective_offset_ms = effective_ms;
+    }
 }
 
 fn restart_tile_for_mode(
@@ -1339,6 +1827,7 @@ fn attach_capture_to_tile(
     capture: sources::gstreamer::Capture,
     status: &str,
 ) -> Result<(), String> {
+    capture.runtime.set_offset_ms(tile.effective_offset_ms);
     tile.stop.store(false, Ordering::Relaxed);
     let worker = match start_preview_worker(
         &tile.key,
@@ -1390,10 +1879,28 @@ fn start_preview_worker(
         .name(format!("source-{}", key.replace([':', '/'], "-")))
         .spawn(move || {
             let mut last_frame = std::time::Instant::now();
+            let mut fps_window_start = std::time::Instant::now();
+            let mut fps_window_frames = 0_u32;
+            let mut preview_fps = 0.0_f64;
+            let mut last_fps_log = std::time::Instant::now();
             let mut logged_first_sample = false;
             while !worker_stop.load(Ordering::Relaxed) {
                 if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
-                    last_frame = std::time::Instant::now();
+                    let now = std::time::Instant::now();
+                    last_frame = now;
+                    fps_window_frames += 1;
+                    let fps_window_elapsed = now.duration_since(fps_window_start);
+                    if fps_window_elapsed >= Duration::from_secs(1) {
+                        preview_fps = fps_window_frames as f64 / fps_window_elapsed.as_secs_f64();
+                        fps_window_frames = 0;
+                        fps_window_start = now;
+                        if now.duration_since(last_fps_log) >= Duration::from_secs(5) {
+                            log::info!(
+                                "Preview sample rate for '{worker_label}': {preview_fps:.1} fps"
+                            );
+                            last_fps_log = now;
+                        }
+                    }
                     if !logged_first_sample {
                         log::info!("First sample received from '{worker_label}'");
                         logged_first_sample = true;
@@ -1445,7 +1952,7 @@ fn start_preview_worker(
                                 pts_ns,
                                 running_time_ns,
                                 level: None,
-                                status: format!("Live · {width}×{height}"),
+                                status: format!("Live · {width}×{height} · {preview_fps:.1} fps"),
                             },
                         );
                     }
@@ -1523,7 +2030,12 @@ fn snapshot_source(tile: &SourceTile) -> SavedSource {
     if let Some(mode) = &tile.active_mode {
         saved.camera_mode = Some(mode.clone());
     }
-    if let Some(SourceKind::Camera { path, .. }) = &tile.kind {
+    // The live device is authoritative only while capture is active. Once
+    // stopped, probing may return driver defaults and overwrite the values
+    // captured when the source was disabled.
+    if tile.enabled
+        && let Some(SourceKind::Camera { path, .. }) = &tile.kind
+    {
         for control in sources::v4l2::probe_controls(path) {
             saved.controls.insert(control.id, control.value);
         }
@@ -1581,15 +2093,35 @@ fn stop_source_tile(tile: SourceTile) {
     log::info!("Stopped active source '{}'", tile.label);
 }
 
-fn rebuild_grid(grid: &gtk4::Grid, tiles: &[SourceTile]) {
+fn update_monitor_layout(grid: &gtk4::Grid, tiles: &[SourceTile], mode: u32, selected: usize) {
     while let Some(child) = grid.first_child() {
         grid.remove(&child);
     }
-    for (position, tile) in tiles.iter().enumerate() {
-        let col = (position % 2) as i32;
-        let row = (position / 2) as i32;
-        grid.attach(&tile.frame, col, row, 1, 1);
+    for (index, tile) in tiles.iter().enumerate() {
+        let health_only = mode == 2;
+        if let Some(picture) = &tile.picture {
+            picture.set_visible(!health_only);
+        }
+        if let Some(meter) = &tile.meter {
+            meter.set_visible(!health_only);
+        }
+        tile.status.set_visible(!health_only);
+        tile.timeline.set_visible(!health_only);
+        tile.health_indicator.set_visible(health_only);
+        let show_tile = match mode {
+            1 => index == selected,
+            _ => true,
+        };
+        if !show_tile {
+            continue;
+        }
+        if mode == 1 {
+            grid.attach(&tile.frame, 0, 0, 1, 1);
+        } else {
+            attach_tile_frame(grid, index, &tile.frame);
+        }
     }
+    grid.show();
 }
 
 #[cfg(test)]

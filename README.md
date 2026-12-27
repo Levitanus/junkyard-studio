@@ -1,6 +1,6 @@
 # Jankyard Studio
 
-Effective and simple audio-vider recorder for Linux, based on GStreamer scrcpy and ffmpeg.
+Effective and simple audio-video recorder for Linux, based on GStreamer scrcpy and ffmpeg.
 
 ![interface](interface.jpg)
 
